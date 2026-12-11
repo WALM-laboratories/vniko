@@ -1,0 +1,1374 @@
+--- a/Makefile
++++ b/Makefile
+@@ -6,6 +6,9 @@
+ SLOT_TEST ?= 0
+ PROFILE ?= 0
+ CG_TILES ?= 0
++NATIVE_BLUE ?= 0
++T4_PILOT ?= 0
++GROUND_CACHE_KIB ?= 0
+ 
+ ifeq ($(PSP_PERF),1)
+ VARIANT := profile
+@@ -49,11 +52,39 @@
+ endif
+ CG_BUILD_PATHS := $(abspath $(BUILD)) $(realpath $(BUILD))
+ ifeq ($(CG_TILES),1)
+-ifeq ($(filter %-cg-tiles,$(abspath $(BUILD))),)
++ifeq ($(findstring -cg-tiles,$(abspath $(BUILD))),)
+ override BUILD := $(if $(filter %/ %/. %/..,$(BUILD)),$(abspath $(BUILD)),$(BUILD))-cg-tiles
+ endif
+-else ifneq ($(filter %-cg-tiles,$(CG_BUILD_PATHS)),)
++else ifneq ($(findstring -cg-tiles,$(CG_BUILD_PATHS)),)
+ $(error BUILD=$(BUILD) is reserved for CG_TILES=1)
++endif
++BLUE_BUILD_PATHS := $(abspath $(BUILD)) $(realpath $(BUILD))
++ifeq ($(NATIVE_BLUE),1)
++ifeq ($(findstring -native-blue,$(abspath $(BUILD))),)
++override BUILD := $(if $(filter %/ %/. %/..,$(BUILD)),$(abspath $(BUILD)),$(BUILD))-native-blue
++endif
++else ifneq ($(findstring -native-blue,$(BLUE_BUILD_PATHS)),)
++$(error BUILD=$(BUILD) is reserved for NATIVE_BLUE=1)
++endif
++T4_BUILD_PATHS := $(abspath $(BUILD)) $(realpath $(BUILD))
++ifeq ($(T4_PILOT),1)
++ifeq ($(findstring -t4-pilot,$(abspath $(BUILD))),)
++override BUILD := $(if $(filter %/ %/. %/..,$(BUILD)),$(abspath $(BUILD)),$(BUILD))-t4-pilot
++endif
++else ifneq ($(findstring -t4-pilot,$(T4_BUILD_PATHS)),)
++$(error BUILD=$(BUILD) is reserved for T4_PILOT=1)
++endif
++GROUND_BUILD_PATHS := $(abspath $(BUILD)) $(realpath $(BUILD))
++ifneq ($(GROUND_CACHE_KIB),0)
++ifneq ($(findstring -ground-cache-,$(GROUND_BUILD_PATHS)),)
++ifeq ($(filter %-ground-cache-$(GROUND_CACHE_KIB),$(GROUND_BUILD_PATHS)),)
++$(error BUILD=$(BUILD) belongs to a different GROUND_CACHE_KIB)
++endif
++else
++override BUILD := $(BUILD)-ground-cache-$(GROUND_CACHE_KIB)
++endif
++else ifneq ($(findstring -ground-cache-,$(GROUND_BUILD_PATHS)),)
++$(error BUILD=$(BUILD) is reserved for an experimental GROUND_CACHE_KIB)
+ endif
+ 
+ V ?= ../../v_linux/v/vnew
+@@ -92,7 +123,7 @@
+ V_GC := $(V_THIRDPARTY)/libgc
+ V_CJSON := $(V_THIRDPARTY)/cJSON
+ CORE_SRC := $(shell find $(PROJECT)/core -name '*.v' ! -name '*_test.v')
+-PSP_CFLAGS := -Os -I"$(PSPSDK)/include" $(PSP_PERF_CFLAGS) -DPSP_CG_TILES=$(if $(CG_TILE_SUFFIX),1,0) -DPSP_BENCHMARK=$(PSP_BENCHMARK) -DPSP_SAVE_ID=\"$(DISC_ID)\" -DPSP_SLOT_TEST=$(SLOT_TEST)
++PSP_CFLAGS := -Os -I"$(PSPSDK)/include" $(PSP_PERF_CFLAGS) -DPSP_CG_TILES=$(if $(CG_TILE_SUFFIX),1,0) -DPSP_BENCHMARK=$(PSP_BENCHMARK) -DPSP_SAVE_ID=\"$(DISC_ID)\" -DPSP_SLOT_TEST=$(SLOT_TEST) -DPSP_GROUND_CACHE_KIB=$(GROUND_CACHE_KIB)
+ # The probe always reports counters, even when packaging a release CSO.
+ PSP_PROBE_CFLAGS := $(filter-out -DPSP_PERF=1,$(filter-out -DPSP_PERF=0,$(PSP_CFLAGS))) -DPSP_PERF=1
+ PSP_PRX_FLAGS = -specs="$(PSPSDK)/lib/prxspecs" \
+@@ -324,7 +355,45 @@
+ test-report-perf:
+ 	"$(PYTHON)" -m unittest discover -s tests -p 'test_report_perf.py' -v
+ 
+-.PHONY: test-render-math test-psp-v
++.PHONY: test-render-math test-psp-v mask-vfpu-probe ge-call-probe
++GE_CALL_PROBE := $(BUILD)/ge-call-probe
++ge-call-probe: $(GE_CALL_PROBE)/EBOOT.PBP
++
++$(GE_CALL_PROBE)/probe.elf: tests/ge_call_probe.c Makefile | check-sdk
++	mkdir -p "$(@D)"
++	"$(PSP_CC)" $(PSP_CFLAGS) -Wall -Wextra -Werror $(PSP_PRX_FLAGS) "$<" \
++		"$(PSPSDK)/lib/prxexports.o" -lpspgu -lpspge -lpspdisplay -o "$@"
++	"$(PSP_TOOLS)psp-fixup-imports" "$@"
++
++$(GE_CALL_PROBE)/probe.prx: $(GE_CALL_PROBE)/probe.elf
++	"$(PSP_TOOLS)psp-prxgen" "$<" "$@"
++
++$(GE_CALL_PROBE)/PARAM.SFO: Makefile | check-sdk
++	mkdir -p "$(@D)"
++	"$(PSP_TOOLS)mksfoex" -d MEMSIZE=0 'OneShot GE Call Probe' "$@"
++
++$(GE_CALL_PROBE)/EBOOT.PBP: $(GE_CALL_PROBE)/PARAM.SFO $(GE_CALL_PROBE)/probe.prx
++	"$(PSP_TOOLS)pack-pbp" "$@" "$<" NULL NULL NULL NULL NULL "$(GE_CALL_PROBE)/probe.prx" NULL
++
++MASK_VFPU_PROBE := $(BUILD)/mask-vfpu-probe
++mask-vfpu-probe: $(MASK_VFPU_PROBE)/EBOOT.PBP
++
++$(MASK_VFPU_PROBE)/mask.elf: tests/mask_vfpu_probe.c tests/mask_alpha_contract.h Makefile | check-sdk
++	mkdir -p "$(@D)"
++	"$(PSP_CC)" $(PSP_CFLAGS) -Wall -Wextra -Werror -Itests $(PSP_PRX_FLAGS) "$<" \
++		"$(PSPSDK)/lib/prxexports.o" -o "$@"
++	"$(PSP_TOOLS)psp-fixup-imports" "$@"
++
++$(MASK_VFPU_PROBE)/mask.prx: $(MASK_VFPU_PROBE)/mask.elf
++	"$(PSP_TOOLS)psp-prxgen" "$<" "$@"
++
++$(MASK_VFPU_PROBE)/PARAM.SFO: Makefile | check-sdk
++	mkdir -p "$(@D)"
++	"$(PSP_TOOLS)mksfoex" -d MEMSIZE=0 'OneShot Mask VFPU Probe' "$@"
++
++$(MASK_VFPU_PROBE)/EBOOT.PBP: $(MASK_VFPU_PROBE)/PARAM.SFO $(MASK_VFPU_PROBE)/mask.prx
++	"$(PSP_TOOLS)pack-pbp" "$@" "$<" NULL NULL NULL NULL NULL "$(MASK_VFPU_PROBE)/mask.prx" NULL
++
+ test-render-math:
+ 	@set -eu; \
+ 	mkdir -p "$(BUILD)"; \
+@@ -388,7 +457,7 @@
+ BOOT_VSRC := $(BOOT)/vsrc
+ PROFILE_VSRC := $(addprefix runtime/,profile_snapshot_psp.v profile_transaction_psp.v profile_import_psp.v profile_migration_psp.v profile_io_psp.v profile_game_psp.v)
+ 
+-$(BOOT_VSRC)/.stamp: $(BOOT_LINUX_SRC) $(PROFILE_VSRC) $(MAP_BACKGROUND_V) runtime/adapt_profile.py runtime/openal_psp/player.v runtime/walm_psp.v runtime/xnb_lzx_psp.v runtime/texture_resolver_psp.v runtime/xnb_psp.v runtime/wme_view_psp.v runtime/wme_splash_psp.v runtime/game_perf_psp.v runtime/game_map_draw_psp.v runtime/desktop_cache_psp.v runtime/title_frame_psp.v runtime/window_scale_psp.v runtime/map_event_stream_psp.v runtime/adapt_texture_sources.py runtime/adapt_v_c.py $(BENCHMARK_INPUTS) Makefile | $(BOOT)
++$(BOOT_VSRC)/.stamp: $(BOOT_LINUX_SRC) $(PROFILE_VSRC) $(MAP_BACKGROUND_V) runtime/native_blue_psp.v runtime/adapt_profile.py runtime/openal_psp/player.v runtime/walm_psp.v runtime/xnb_lzx_psp.v runtime/texture_resolver_psp.v runtime/xnb_psp.v runtime/wme_view_psp.v runtime/wme_splash_psp.v runtime/game_perf_psp.v runtime/game_map_draw_psp.v runtime/desktop_cache_psp.v runtime/title_frame_psp.v runtime/window_scale_psp.v runtime/map_event_stream_psp.v runtime/adapt_texture_sources.py runtime/adapt_v_c.py $(BENCHMARK_INPUTS) Makefile | $(BOOT)
+ 	rm -rf "$(BOOT_VSRC)"
+ 	mkdir -p "$(BOOT_VSRC)/exporters/linux_sdl2/openal"
+ 	cp $(BOOT_LINUX_SRC) "$(BOOT_VSRC)/"
+@@ -402,7 +471,7 @@
+ 	cp runtime/wme_splash_psp.v "$(BOOT_VSRC)/wme_splash.v"
+ 	cp runtime/game_perf_psp.v "$(BOOT_VSRC)/game_perf.v"
+ 	cp $(MAP_BACKGROUND_V) runtime/game_map_draw_psp.v runtime/desktop_cache_psp.v runtime/title_frame_psp.v \
+-		runtime/window_scale_psp.v runtime/map_event_stream_psp.v "$(BOOT_VSRC)/"
++		runtime/window_scale_psp.v runtime/map_event_stream_psp.v runtime/native_blue_psp.v "$(BOOT_VSRC)/"
+ 	"$(PYTHON)" runtime/adapt_texture_sources.py "$(BOOT_VSRC)"
+ ifeq ($(PSP_BENCHMARK),1)
+ 	"$(PYTHON)" tools/adapt_benchmark.py "$(BOOT_VSRC)"
+@@ -526,7 +595,7 @@
+ 	touch "$@"
+ 
+ $(PSP_CONTENT): $(CONTENT_INPUTS) runtime/prepare_textures.py Makefile | $(UMD)
+-	"$(PYTHON)" runtime/prepare_textures.py "$(GAME)/content" "$@"
++	"$(PYTHON)" runtime/prepare_textures.py "$(GAME)/content" "$@" $(if $(filter 1,$(NATIVE_BLUE)),--native-blue,) $(if $(filter 1,$(T4_PILOT)),--t4-pilot,)
+ 	touch "$@"
+ 
+ ifeq ($(CG_TILES),1)
+--- a/runtime/adapt_texture_sources.py
++++ b/runtime/adapt_texture_sources.py
+@@ -223,9 +223,16 @@
+     source = replace_once(
+         source,
+         "\timage := load_xnb_file(resolved) or {",
++        "\tif assets.renderer != 0 {\n"
++        "\t\tif native := assets.psp_native_blue(resolved) {\n"
++        "\t\t\tassets.textures[resolved] = native\n"
++        "\t\t\tassets.psp_touch_texture(resolved)\n"
++        "\t\t\treturn native\n"
++        "\t\t}\n"
++        "\t}\n"
+         "\tif assets.renderer != 0 && (path.starts_with('pictures/cg_wake')"
+         " || path in ['pictures/cg_niko_in_bed_zoom', 'pictures/cg_niko_in_bed_zoom_en',"
+-        " 'npc/vehicle_blue_minecart_square']) {\n"
++        " 'npc/vehicle_blue_minecart_square', 'pictures/b0']) {\n"
+         "\t\tmut w, mut h := 0, 0\n"
+         "\t\tmut handle := voidptr(0)\n"
+         "\t\tif resolved.ends_with('/pictures/cg_niko_in_bed_zoom.xnb') {\n"
+--- a/runtime/map_background_psp.v
++++ b/runtime/map_background_psp.v
+@@ -5,6 +5,8 @@
+ 
+ fn C.psp_sdl_load_ground_page(renderer voidptr, path &char, offset int, w int, h int, palette &u8) voidptr
+ fn C.psp_sdl_draw_ground_page(renderer voidptr, texture voidptr, sx int, sy int, cols int, rows int, dx int, dy int)
++fn C.psp_ground_cache_limit() usize
++fn C.psp_ground_cache_report(bytes usize)
+ 
+ struct PspGroundPage {
+ mut:
+@@ -14,6 +16,7 @@
+ 	frame   u64
+ 	tone    gamescript.GameTone
+ 	gamma   int
++	bytes   usize
+ }
+ 
+ // A 320x240 logical viewport intersects at most four 512x512 blocks. No page
+@@ -22,13 +25,33 @@
+ mut:
+ 	pages [4]PspGroundPage
+ 	shade []u8
++	resident_bytes usize
++}
++
++// Padded PT8S index/palette payload plus nominal retained CPU palette bytes.
++// Allocation metadata, GC size rounding and the temporary loader buffers are
++// not counted. The separate 1024-byte shared shade workspace is reserved.
++fn psp_ground_page_bytes(width int, height int) usize {
++	if width < 1 || height < 1 || width > 512 || height > 512 { return 0 }
++	mut pitch, mut rows := 16, 1
++	for pitch < width { pitch *= 2 }
++	for rows < height { rows *= 2 }
++	index_bytes := (pitch * rows + 63) & ~63
++	return usize(index_bytes + 2048)
++}
++
++fn (mut cache PspGroundCache) drop(i int) {
++	page := cache.pages[i]
++	if page.texture != 0 { C.SDL_DestroyTexture(page.texture) }
++	cache.resident_bytes -= page.bytes
++	C.psp_ground_cache_report(cache.resident_bytes)
++	cache.pages[i] = PspGroundPage{}
+ }
+ 
+ fn (mut cache PspGroundCache) trim(frame u64, all bool) {
+-	for mut page in cache.pages {
++	for i, page in cache.pages {
+ 		if page.offset != 0 && (all || page.frame != frame) {
+-			if page.texture != 0 { C.SDL_DestroyTexture(page.texture) }
+-			page = PspGroundPage{}
++			cache.drop(i)
+ 		}
+ 	}
+ }
+@@ -40,13 +63,37 @@
+ 		if page.offset == 0 || (slot < 0 && page.frame != frame) { slot = i }
+ 	}
+ 	if slot < 0 { return unsafe { nil } }
++	if cache.pages[slot].offset != block.offset {
++		needed := psp_ground_page_bytes(block.area.w * 16, block.area.h * 16)
++		limit := C.psp_ground_cache_limit()
++		if needed == 0 { return unsafe { nil } }
++		if limit != 0 {
++			if limit < 1024 || needed > limit - 1024 { return unsafe { nil } }
++			for cache.resident_bytes > limit - 1024 - needed {
++				mut victim := -1
++				for i, candidate in cache.pages {
++					if candidate.offset != 0 && candidate.frame != frame { victim = i; break }
++				}
++				if victim < 0 { return unsafe { nil } }
++				cache.drop(victim)
++			}
++		}
++	}
+ 	mut page := &cache.pages[slot]
+ 	if page.offset != block.offset {
+-		if page.texture != 0 { C.SDL_DestroyTexture(page.texture) }
++		cache.drop(slot)
++		page = &cache.pages[slot]
+ 		page.palette = []u8{len: 1024}
+ 		page.texture = C.psp_sdl_load_ground_page(renderer, path.str, block.offset,
+ 			block.area.w * 16, block.area.h * 16, page.palette.data)
++		if page.texture == 0 {
++			cache.pages[slot] = PspGroundPage{}
++			return unsafe { nil }
++		}
+ 		page.offset = block.offset
++		page.bytes = psp_ground_page_bytes(block.area.w * 16, block.area.h * 16)
++		cache.resident_bytes += page.bytes
++		C.psp_ground_cache_report(cache.resident_bytes)
+ 		page.tone = gamescript.tone_zero
+ 		page.gamma = 100
+ 	}
+--- /dev/null
++++ b/runtime/native_blue_psp.v
+@@ -0,0 +1,26 @@
++module main
++
++import core.gamescript
++
++fn C.psp_gc_free_bytes() usize
++
++// 12 RGBA pages of 512x64, one 340x64 RGBA scratch band and a 2 MiB
++// reserve. Aggregate free bytes are only a conservative preflight, not
++// proof of contiguous allocations or of a full 32 MiB operating envelope.
++fn psp_native_blue_budget(free_bytes usize) bool {
++	return free_bytes >= usize(12 * 512 * 64 * 4 + 340 * 64 * 4 + 2 * 1024 * 1024)
++}
++
++// Optional, exact source pixels. Any unavailable/invalid sidecar or failed
++// page allocation falls back to the ordinary staged XNB in load_plain().
++fn (mut assets GameAssets) psp_native_blue(path string) ?GameTexture {
++	if !path.ends_with('/pictures/cg_blue.xnb') { return none }
++	native_path := path + '.native'
++	image := psp_atlas_header(native_path) or { return none }
++	if image.atlas_offset == 0 || image.w != 340 || image.h != 758
++		|| !psp_native_blue_budget(C.psp_gc_free_bytes()) { return none }
++	handle := assets.psp_load_atlas(native_path, image, gamescript.tone_zero, 0, 100, voidptr(0)) or {
++		return none
++	}
++	return GameTexture{handle, image.w, image.h}
++}
+--- a/runtime/prepare_textures.py
++++ b/runtime/prepare_textures.py
+@@ -102,14 +102,16 @@
+     return header + pixels + GEOMETRY.pack(b"PSPX", width, height)
+ 
+ 
+-def indexed_texture(data, *, sprite=False):
++def indexed_texture(data, *, sprite=False, four_bit=False):
+     offset = texture_offset(data)
+     if offset is None:
+         return None
+     surface, width, height, _, length = TEXTURE_HEADER.unpack_from(data, offset)
+     if sprite and 0 < width <= 512 and 0 < height <= 512:
+-        header = struct.pack("<4sHH", b"PT8S", width, height)
++        header = struct.pack("<4sHH", b"PT4S" if four_bit else b"PT8S", width, height)
+     else:
++        if four_bit:
++            return None
+         header = {(320, 240): b"PT8W", (640, 480): b"PT8Z"}.get((width, height))
+     if surface != 0 or header is None or length != width * height * 4:
+         return None
+@@ -122,9 +124,16 @@
+     for i in range(0, length, 4):
+         color = bytes(pixels[i:i + 4])
+         index = palette.setdefault(color, len(palette))
+-        if index >= 256:
++        if index >= (16 if four_bit else 256):
+             return None
+         indices.append(index)
++    if four_bit:
++        packed = bytearray()
++        for y in range(height):
++            row = indices[y * width:(y + 1) * width]
++            for x in range(0, width, 2):
++                packed.append(row[x] | ((row[x + 1] if x + 1 < width else 0) << 4))
++        indices = packed
+     return header + b"".join(palette).ljust(1024, b"\0") + indices
+ 
+ 
+@@ -150,7 +159,7 @@
+     return None
+ 
+ 
+-def stage_content(source, output):
++def stage_content(source, output, *, native_blue=False, t4_pilot=False):
+     if not source.is_dir() or output == source or source in output.parents or output in source.parents:
+         raise ValueError("content source and destination must be separate trees")
+     output.parent.mkdir(parents=True, exist_ok=True)
+@@ -169,6 +178,12 @@
+                 try:
+                     original = path.read_bytes()
+                     replacement = resize_texture(original, relative)
++                    if native_blue and relative == Path("pictures/cg_blue.xnb"):
++                        target.with_suffix(".xnb.native").write_bytes(original)
++                    if t4_pilot and relative == Path("pictures/b0.xnb"):
++                        indexed = indexed_texture(original, sprite=True, four_bit=True)
++                        if indexed is not None:
++                            target.with_suffix(".xnb.pt8").write_bytes(indexed)
+                     if relative.parts[0] in LOCATION_ATLAS_DIRS:
+                         mask = clear_tile_mask(original)
+                         if mask is not None:
+@@ -203,8 +218,13 @@
+     parser = argparse.ArgumentParser(description=__doc__)
+     parser.add_argument("source", type=Path)
+     parser.add_argument("output", type=Path)
++    parser.add_argument("--native-blue", action="store_true",
++                        help="include the experimental full-resolution cg_blue sidecar")
++    parser.add_argument("--t4-pilot", action="store_true",
++                        help="include the experimental lossless b0 T4 sidecar")
+     args = parser.parse_args()
+     try:
+-        stage_content(args.source.resolve(), args.output.resolve())
++        stage_content(args.source.resolve(), args.output.resolve(), native_blue=args.native_blue,
++                      t4_pilot=args.t4_pilot)
+     except (OSError, ValueError) as error:
+         parser.exit(1, f"{error}\n")
+--- a/runtime/psp_perf.c
++++ b/runtime/psp_perf.c
+@@ -620,6 +620,11 @@
+               PERF_DELTA(present_syncs) - PERF_DELTA(readback_syncs));
+     write_u64(file, "stat.desktop_cache_rebuilds", desktop_cache_rebuilds);
+     write_u64(file, "stat.title_frame_reuses", title_frame_reuses);
++    unsigned long ground_resident, ground_high;
++    extern void psp_ground_cache_snapshot(unsigned long *, unsigned long *);
++    psp_ground_cache_snapshot(&ground_resident, &ground_high);
++    write_u64(file, "stat.ground_resident_pages_palettes", ground_resident);
++    write_u64(file, "stat.ground_resident_pages_palettes_high", ground_high);
+ #undef PERF_DELTA
+ 
+     fprintf(file, "# audio_outputs=%u\n", (unsigned)(audio_end.outputs - audio_at_start.outputs));
+--- a/runtime/psp_render.c
++++ b/runtime/psp_render.c
+@@ -1035,10 +1035,47 @@
+         sceKernelDcacheWritebackRange(page->pixels, page->bytes);
+     }
+ #if PSP_PERF
+-    perf_stats.upload_bytes += (uint64_t)texture->stored_width * texture->stored_height +
++    perf_stats.upload_bytes += (uint64_t)(texture->format == GU_PSM_T4 ?
++                               (texture->stored_width + 1) / 2 : texture->stored_width) * texture->stored_height +
+                                1024 * texture->page_columns;
+     sample_texture_peaks();
+ #endif
++}
++
++static PspRenderTexture *create_indexed_t4(const uint32_t *palette, int width, int height)
++{
++    if (!palette || width <= 0 || width > PAGE_SIZE || height <= 0 || height > PAGE_SIZE)
++        return NULL;
++    PspRenderTexture *texture = calloc(1, sizeof(*texture) + sizeof(TexturePage));
++    if (!texture)
++        return NULL;
++    texture->width = texture->pixel_width = texture->stored_width = width;
++    texture->height = texture->pixel_height = texture->stored_height = height;
++    texture->format = GU_PSM_T4;
++    texture->page_columns = texture->page_rows = 1;
++    texture->page_height = PAGE_SIZE;
++    texture->pages = (TexturePage *)(texture + 1);
++    TexturePage *page = texture->pages;
++    page->width = next_power_of_two(width);
++    page->height = next_power_of_two(height);
++    page->pitch = page->width < 32 ? 32 : page->width;
++    page->format = GU_PSM_T4;
++    size_t index_bytes = (size_t)page->pitch * page->height / 2;
++    size_t palette_offset = (index_bytes + 63) & ~(size_t)63;
++    page->bytes = palette_offset + 256 * sizeof(*palette);
++    page->pixels = memalign(64, page->bytes);
++    page->native_pixels = page->pixels != NULL;
++    if (!page->pixels)
++        page->pixels = GC_MALLOC_ATOMIC_UNCOLLECTABLE(page->bytes);
++    if (!page->pixels) {
++        psp_render_texture_destroy(texture);
++        return NULL;
++    }
++    memset(page->pixels, 0, palette_offset);
++    page->palette = (uint32_t *)((uint8_t *)page->pixels + palette_offset);
++    memcpy(page->palette, palette, 256 * sizeof(*palette));
++    psp_texture_bytes += page->bytes;
++    return texture;
+ }
+ 
+ PspRenderTexture *psp_render_texture_indexed(const uint8_t *indices, const uint32_t *palette,
+@@ -1056,19 +1093,21 @@
+ 
+ PspRenderTexture *psp_render_read_indexed_texture(FILE *file, int *width, int *height)
+ {
+-    enum { ROWS = 16, MAX_WIDTH = 640 };
++    /* Keep staging bounded without a 10 KiB array on the game thread stack. */
++    enum { ROWS = 4, MAX_WIDTH = 640 };
+     char magic[4];
+     uint32_t palette[256];
+     if (fread(magic, sizeof(magic), 1, file) != 1)
+         return NULL;
+-    int w, h;
++    int w, h, four_bit = 0;
+     if (memcmp(magic, "PT8W", 4) == 0) {
+         w = 320;
+         h = 240;
+     } else if (memcmp(magic, "PT8Z", 4) == 0) {
+         w = 640;
+         h = 480;
+-    } else if (memcmp(magic, "PT8S", 4) == 0) {
++    } else if (memcmp(magic, "PT8S", 4) == 0 || memcmp(magic, "PT4S", 4) == 0) {
++        four_bit = magic[2] == '4';
+         uint16_t dimensions[2];
+         if (fread(dimensions, sizeof(dimensions), 1, file) != 1 ||
+             dimensions[0] > PAGE_SIZE || dimensions[1] > PAGE_SIZE)
+@@ -1080,9 +1119,25 @@
+     }
+     if (fread(palette, sizeof(palette), 1, file) != 1)
+         return NULL;
+-    PspRenderTexture *texture = create_indexed(palette, w, h, w, h);
++    PspRenderTexture *texture = four_bit ? create_indexed_t4(palette, w, h) :
++                                           create_indexed(palette, w, h, w, h);
+     if (!texture)
+         return NULL;
++    if (four_bit) {
++        TexturePage *page = texture->pages;
++        size_t row_bytes = ((size_t)w + 1) / 2;
++        for (int y = 0; y < h; ++y) {
++            uint8_t *row = (uint8_t *)page->pixels + (size_t)y * page->pitch / 2;
++            if (fread(row, 1, row_bytes, file) != row_bytes) {
++                psp_render_texture_destroy(texture);
++                return NULL;
++            }
++        }
++        finish_indexed(texture);
++        *width = w;
++        *height = h;
++        return texture;
++    }
+     uint8_t rows[ROWS * MAX_WIDTH];
+     for (int y = 0; y < h; y += ROWS) {
+         int count = smaller(ROWS, h - y);
+--- a/runtime/sdl_psp.c
++++ b/runtime/sdl_psp.c
+@@ -75,6 +75,50 @@
+ static UiLayer *ui_recording;
+ static unsigned ui_frame;
+ 
++static void ui_invalidate_texture(const PspRenderTexture *render)
++{
++    if (!render)
++        return;
++    for (int i = 0; i < UI_CACHE_LAYERS; ++i) {
++        UiLayer *layer = &ui_layers[i];
++        for (int j = 0; j < layer->count; ++j) {
++            if (layer->commands[j].texture == render) {
++                layer->valid = 0;
++                layer->count = 0;
++                if (ui_recording == layer)
++                    ui_recording = NULL;
++                break;
++            }
++        }
++    }
++}
++
++#ifndef PSP_GROUND_CACHE_KIB
++#define PSP_GROUND_CACHE_KIB 0
++#endif
++#if PSP_GROUND_CACHE_KIB < 0 || PSP_GROUND_CACHE_KIB > 65536
++#error "PSP_GROUND_CACHE_KIB must be between 0 and 65536"
++#endif
++
++unsigned long psp_ground_cache_limit(void)
++{
++    return (unsigned long)PSP_GROUND_CACHE_KIB * 1024ul;
++}
++
++static unsigned long ground_cache_resident, ground_cache_high;
++void psp_ground_cache_report(unsigned long bytes)
++{
++    ground_cache_resident = bytes;
++    if (bytes > ground_cache_high)
++        ground_cache_high = bytes;
++}
++
++void psp_ground_cache_snapshot(unsigned long *resident, unsigned long *high)
++{
++    *resident = ground_cache_resident;
++    *high = ground_cache_high;
++}
++
+ static void ui_command(UiCommand command)
+ {
+     if (ui_recording) {
+@@ -327,6 +371,9 @@
+ int psp_sdl_masked_overlay(SDL_Texture *overlay, SDL_Texture *source, const uint8_t *red,
+                            const uint8_t *alpha)
+ {
++    if (!overlay)
++        return -1;
++    ui_invalidate_texture(overlay->render);
+     if (!overlay->render)
+         overlay->render = psp_render_masked_overlay_create(source ? source->render : NULL);
+     if (!overlay->render)
+@@ -475,18 +522,7 @@
+     if (!texture) {
+         return;
+     }
+-    for (int i = 0; i < UI_CACHE_LAYERS; ++i) {
+-        UiLayer *layer = &ui_layers[i];
+-        for (int j = 0; j < layer->count; ++j) {
+-            if (layer->commands[j].texture == texture->render) {
+-                layer->valid = 0;
+-                layer->count = 0;
+-                if (ui_recording == layer)
+-                    ui_recording = NULL;
+-                break;
+-            }
+-        }
+-    }
++    ui_invalidate_texture(texture->render);
+     if (renderer.target == texture) {
+         SDL_SetRenderTarget(&renderer, NULL);
+     }
+@@ -522,6 +558,7 @@
+ 
+ int psp_sdl_write_atlas(SDL_Texture *texture, int y, int rows, const void *pixels)
+ {
++    ui_invalidate_texture(texture ? texture->render : NULL);
+     return texture ? psp_render_atlas_write(texture->render, y, rows, pixels) : -1;
+ }
+ 
+@@ -567,6 +604,7 @@
+ 
+ int psp_sdl_update_indexed_palette(SDL_Texture *texture, const uint32_t *palette)
+ {
++    ui_invalidate_texture(texture ? texture->render : NULL);
+     return texture ? psp_render_texture_update_palette(texture->render, palette) : -1;
+ }
+ 
+@@ -627,6 +665,7 @@
+     if (!texture->render) {
+         return psp_sdl_upload_texture(texture, pixels, w, h);
+     }
++    ui_invalidate_texture(texture->render);
+     psp_render_texture_update(texture->render, (const uint32_t *)pixels);
+     return 0;
+ }
+--- a/runtime/xnb_psp.v
++++ b/runtime/xnb_psp.v
+@@ -239,7 +239,8 @@
+ // compressed and resized (PSPX) textures use the ordinary decoder.
+ fn psp_atlas_header(path string) !XnbTexture {
+ 	if path.ends_with('/tilesets/start.xnb')
+-		|| !(path.contains('/tilesets/') || path.contains('/autotiles/')) {
++		|| !(path.contains('/tilesets/') || path.contains('/autotiles/')
++		|| path.ends_with('/pictures/cg_blue.xnb.native')) {
+ 		return XnbTexture{}
+ 	}
+ 	size := os.file_size(path)
+--- /dev/null
++++ b/tests/ge_call_probe.c
+@@ -0,0 +1,94 @@
++/* Opt-in, standalone immutable GU_CALL display-list experiment. */
++#include <pspge.h>
++#include <pspgu.h>
++#include <pspkernel.h>
++#include <psputils.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <string.h>
++
++PSP_MODULE_INFO("OneShot GE Call Probe", 0, 1, 0);
++PSP_MAIN_THREAD_ATTR(PSP_THREAD_ATTR_USER);
++
++enum { WIDTH = 64, HEIGHT = 64, STRIDE = 512 };
++typedef struct { uint32_t color; int16_t x, y, z, pad; } Vertex;
++static uint32_t direct[2048] __attribute__((aligned(64)));
++static uint32_t sublist[256] __attribute__((aligned(64)));
++static const Vertex vertices[2] __attribute__((aligned(64))) = {
++    {0xff3294e7, 7, 9, 0, 0}, {0xff3294e7, 55, 53, 0, 0}
++};
++static uint16_t expected[STRIDE * HEIGHT];
++static uint16_t result[STRIDE * HEIGHT] __attribute__((aligned(64)));
++
++static void draw_shape(void)
++{
++    sceGuDisable(GU_TEXTURE_2D);
++    sceGuDisable(GU_BLEND);
++    sceGuDisable(GU_ALPHA_TEST);
++    sceGuDrawArray(GU_SPRITES, GU_COLOR_8888 | GU_VERTEX_16BIT | GU_TRANSFORM_2D,
++                   2, NULL, vertices);
++}
++
++static int render(int use_list)
++{
++    sceGuStart(GU_DIRECT, direct);
++    sceGuDrawBuffer(GU_PSM_5650, (void *)0, STRIDE);
++    sceGuOffset(2048 - WIDTH / 2, 2048 - HEIGHT / 2);
++    sceGuViewport(2048, 2048, WIDTH, HEIGHT);
++    sceGuScissor(0, 0, WIDTH, HEIGHT);
++    sceGuEnable(GU_SCISSOR_TEST);
++    sceGuDisable(GU_DEPTH_TEST);
++    sceGuDisable(GU_CULL_FACE);
++    sceGuClearColor(0xff000000);
++    sceGuClear(GU_COLOR_BUFFER_BIT);
++    int status = 0;
++    if (use_list)
++        status = sceGuCallList(sublist);
++    else
++        draw_shape();
++    sceGuFinish();
++    sceGuSync(GU_SYNC_FINISH, GU_SYNC_WHAT_DONE);
++    return status;
++}
++
++static void readback(void)
++{
++    sceKernelDcacheWritebackInvalidateRange(result, sizeof(result));
++    sceGuStart(GU_DIRECT, direct);
++    sceGuCopyImage(GU_PSM_5650, 0, 0, STRIDE, HEIGHT, STRIDE,
++                   sceGeEdramGetAddr(), 0, 0, STRIDE, result);
++    sceGuFinish();
++    sceGuSync(GU_SYNC_FINISH, GU_SYNC_WHAT_DONE);
++    sceKernelDcacheInvalidateRange(result, sizeof(result));
++}
++
++int main(void)
++{
++    FILE *log = fopen("ms0:/PSP/SAVEDATA/OSHT00001/ge-call-probe.log", "w");
++    if (!log) return 1;
++    sceGuInit();
++    /* No GE work is pending while the immutable list is constructed. */
++    sceGuStart(GU_CALL, sublist);
++    draw_shape();
++    int list_bytes = sceGuFinish();
++    sceKernelDcacheWritebackRange(sublist, sizeof(sublist));
++    sceKernelDcacheWritebackRange(vertices, sizeof(vertices));
++    int pass = list_bytes > 0 && list_bytes <= (int)sizeof(sublist) && render(0) == 0;
++    readback();
++    memcpy(expected, result, sizeof(expected));
++    int shape_nonblack = expected[20 * STRIDE + 20] != expected[0];
++    unsigned nonzero = 0;
++    for (int i = 0; i < STRIDE * HEIGHT; ++i) nonzero += expected[i] != 0;
++    fprintf(log, "baseline_first=%04x baseline_center=%04x baseline_nonzero=%u\n",
++            expected[0], expected[20 * STRIDE + 20], nonzero);
++    for (int i = 0; i < 10; ++i) {
++        int status = render(1);
++        readback();
++        pass &= status == 0 && memcmp(expected, result, sizeof(expected)) == 0;
++    }
++    fprintf(log, "list_bytes=%d\nshape_nonblack=%d\nreplays=10\nge_call_parity=%d\n",
++            list_bytes, shape_nonblack, pass && shape_nonblack);
++    fclose(log);
++    sceGuTerm();
++    return !(pass && shape_nonblack);
++}
+--- /dev/null
++++ b/tests/mask_alpha_contract.h
+@@ -0,0 +1,20 @@
++#ifndef MASK_ALPHA_CONTRACT_H
++#define MASK_ALPHA_CONTRACT_H
++#include <stdint.h>
++
++/* All four sums are in 0..1020; truncating each sum / 4 matches the
++ * production 5:4 mask's direct, pairwise and four-sample paths exactly. */
++static inline void mask_alpha_group_sums(const uint8_t *top, const uint8_t *bottom,
++                                         const uint8_t *alpha, uint32_t sums[4])
++{
++    if (!bottom) {
++        for (int i = 0; i < 3; ++i)
++            sums[i] = (uint32_t)alpha[top[i]] * 4;
++        sums[3] = (uint32_t)(alpha[top[3]] + alpha[top[4]]) * 2;
++    } else {
++        for (int i = 0; i < 3; ++i)
++            sums[i] = (uint32_t)(alpha[top[i]] + alpha[bottom[i]]) * 2;
++        sums[3] = alpha[top[3]] + alpha[top[4]] + alpha[bottom[3]] + alpha[bottom[4]];
++    }
++}
++#endif
+--- /dev/null
++++ b/tests/mask_vfpu_probe.c
+@@ -0,0 +1,96 @@
++/* Isolated opt-in numeric probe, not linked to the game or its mixer.
++ * The probe is the only VFPU user in this process and owns matrix 0. */
++#include <pspkernel.h>
++#include <pspthreadman.h>
++#include <stdint.h>
++#include <stdio.h>
++#include "mask_alpha_contract.h"
++
++PSP_MODULE_INFO("OneShot mask VFPU probe", 0, 1, 0);
++PSP_MAIN_THREAD_ATTR(PSP_THREAD_ATTR_USER | PSP_THREAD_ATTR_VFPU);
++PSP_MAIN_THREAD_STACK_SIZE_KB(64);
++
++static uint32_t input[4] __attribute__((aligned(16)));
++static uint32_t output[4] __attribute__((aligned(16)));
++static uint8_t mask_red[640 * 480];
++static uint32_t mask_scalar[512 * 384], mask_candidate[512 * 384];
++
++/* The conversion has an exact fractional scale of 2^-2. Each lane is in
++ * 0..1020, so float representation is exact and vf2iz is floor for these
++ * nonnegative inputs. Buffers are private and 16-byte aligned. */
++static void quarter4(void)
++{
++    __asm__ volatile(
++        "lv.q C000, 0(%1)\n"
++        "vi2f.q C000, C000[x,y,z,w], 2\n"
++        "vf2iz.q C000, C000[x,y,z,w], 0\n"
++        "sv.q C000, 0(%0)\n"
++        :: "r"(output), "r"(input) : "memory");
++}
++
++static unsigned test_whole_mask(const uint8_t *alpha)
++{
++    for (int i = 0; i < 640 * 480; ++i)
++        mask_red[i] = (uint8_t)(i * 13 + i / 640);
++    for (int y = 0; y < 384; ++y) {
++        const uint8_t *top = mask_red + (y * 5 / 4) * 640;
++        const uint8_t *bottom = y % 4 == 3 ? top + 640 : NULL;
++        for (int x = 0; x < 640; x += 5) {
++            uint32_t *ref = mask_scalar + y * 512 + x / 5 * 4;
++            uint32_t *dst = mask_candidate + y * 512 + x / 5 * 4;
++            mask_alpha_group_sums(top + x, bottom ? bottom + x : NULL, alpha, input);
++            quarter4();
++            for (int lane = 0; lane < 4; ++lane) {
++                uint32_t rgb = (uint32_t)(y * 512 + x / 5 * 4 + lane) & 0x00ffffffu;
++                ref[lane] = rgb | ((input[lane] / 4) << 24);
++                dst[lane] = rgb | (output[lane] << 24);
++            }
++        }
++    }
++    unsigned mismatches = 0;
++    for (int i = 0; i < 512 * 384; ++i)
++        mismatches += mask_scalar[i] != mask_candidate[i];
++    return mismatches;
++}
++
++int main(void)
++{
++    FILE *log = fopen("ms0:/PSP/SAVEDATA/OSHT00001/mask-vfpu-probe.log", "w");
++    SceKernelThreadInfo info = {0};
++    info.size = sizeof(info);
++    int attr_ok = sceKernelReferThreadStatus(sceKernelGetThreadId(), &info) == 0 &&
++                  (info.attr & PSP_THREAD_ATTR_VFPU) != 0;
++    if (!attr_ok) {
++        printf("mask_vfpu_thread_attribute=0\n");
++        if (log) { fprintf(log, "mask_vfpu_thread_attribute=0\n"); fclose(log); }
++        return 1;
++    }
++    uint8_t alpha[256], top[5], bottom[5];
++    for (int i = 0; i < 256; ++i)
++        alpha[i] = (uint8_t)(i * 73 + 19);
++    unsigned mismatches = 0;
++    for (int k = 0; k < 65536; ++k) {
++        for (int j = 0; j < 5; ++j) {
++            top[j] = (uint8_t)(k + j * 41);
++            bottom[j] = (uint8_t)((k >> 8) + j * 61);
++        }
++        for (int row = 0; row < 2; ++row) {
++            mask_alpha_group_sums(top, row ? bottom : NULL, alpha, input);
++            quarter4();
++            for (int lane = 0; lane < 4; ++lane)
++                mismatches += output[lane] != input[lane] / 4;
++        }
++    }
++    unsigned image_mismatches = test_whole_mask(alpha);
++    mismatches += image_mismatches;
++    printf("mask_vfpu_thread_attribute=1\n");
++    printf("mask_vfpu_groups=%u\n", 65536u * 2u);
++    printf("mask_vfpu_mismatches=%u\n", mismatches);
++    if (log) {
++        fprintf(log, "mask_vfpu_thread_attribute=1\nmask_vfpu_groups=%u\n"
++                "mask_vfpu_image_mismatches=%u\nmask_vfpu_mismatches=%u\n",
++                65536u * 2u, image_mismatches, mismatches);
++        fclose(log);
++    }
++    return mismatches != 0;
++}
+--- a/tests/render_probe.c
++++ b/tests/render_probe.c
+@@ -43,6 +43,12 @@
+ SDL_Renderer *SDL_CreateRenderer(SDL_Window *target, int index, uint32_t flags);
+ int SDL_RenderSetLogicalSize(SDL_Renderer *target, int w, int h);
+ int SDL_RenderFillRect(SDL_Renderer *target, void *rect);
++typedef struct SDL_Texture SDL_Texture;
++SDL_Texture *SDL_CreateTexture(SDL_Renderer *target, uint32_t format, int access, int w, int h);
++void SDL_DestroyTexture(SDL_Texture *texture);
++int SDL_UpdateTexture(SDL_Texture *texture, void *rect, const void *pixels, int pitch);
++int SDL_RenderCopy(SDL_Renderer *target, SDL_Texture *texture, void *src, void *dst);
++int psp_sdl_upload_texture(SDL_Texture *texture, const void *pixels, int w, int h);
+ int psp_sdl_ui_layer(SDL_Renderer *target, int index, const char *key);
+ void psp_sdl_ui_layer_end(int succeeded);
+ 
+@@ -956,6 +962,31 @@
+     return passed;
+ }
+ 
++static int check_ui_texture_invalidation(FILE *log)
++{
++    SDL_Renderer *renderer = SDL_CreateRenderer(NULL, 0, 0);
++    uint32_t first[16 * 16], second[16 * 16];
++    for (int i = 0; i < 16 * 16; ++i) {
++        first[i] = 0xff0000ffu;
++        second[i] = 0xffff0000u;
++    }
++    SDL_Texture *texture = SDL_CreateTexture(renderer, 0, 0, 16, 16);
++    int passed = texture && psp_sdl_upload_texture(texture, first, 16, 16) == 0;
++    if (passed) {
++        int rect[4] = {0, 0, 16, 16};
++        passed &= psp_sdl_ui_layer(renderer, 2, "texture-update") == 0;
++        SDL_RenderCopy(renderer, texture, NULL, rect);
++        psp_sdl_ui_layer_end(1);
++        passed &= psp_sdl_ui_layer(renderer, 2, "texture-update") == 1;
++        passed &= SDL_UpdateTexture(texture, NULL, second, 16 * 4) == 0;
++        passed &= psp_sdl_ui_layer(renderer, 2, "texture-update") == 0;
++        psp_sdl_ui_layer_end(0);
++        SDL_DestroyTexture(texture);
++    }
++    emit(log, "ui_texture_invalidation_pass", passed);
++    return passed;
++}
++
+ static int check_rgba_atlas_rows(FILE *log, PspRenderTexture *target, uint32_t *pixels)
+ {
+     uint32_t *source = malloc(160 * 160 * sizeof(*source));
+@@ -1043,6 +1074,7 @@
+     int location_atlas_passed = check_native_atlas(log, target, readback, 2500, 64, "native_location_atlas_pass");
+     int atlas_rows_passed = check_rgba_atlas_rows(log, target, readback);
+     int tutorial_passed = check_tutorial_commands(log);
++    int ui_mutation_passed = check_ui_texture_invalidation(log);
+     measure_wallpaper_cache(log, texture);
+     psp_render_texture_destroy(target);
+     int glitch_passed = measure_target_copy(log);
+@@ -1065,5 +1097,6 @@
+     return passed && sprite_passed && target_passed && lifetime_passed &&
+         restart_passed && wallpaper_passed && accounting_passed && formats_passed &&
+         fixtures_passed && window_passed && atlas_passed && location_atlas_passed && atlas_rows_passed && copy_passed &&
+-        indexed_passed && mask_upload_passed && mask_overlay_passed && glitch_passed && tutorial_passed ? 0 : 1;
+-}
++        indexed_passed && mask_upload_passed && mask_overlay_passed && glitch_passed && tutorial_passed &&
++        ui_mutation_passed ? 0 : 1;
++}
+--- /dev/null
++++ b/tests/test_ge_replay_contract.py
+@@ -0,0 +1,33 @@
++import re
++import subprocess
++import tempfile
++import unittest
++from pathlib import Path
++
++PSP = Path(__file__).resolve().parents[1]
++
++
++class GEReplayContractTest(unittest.TestCase):
++    def test_texture_mutations_invalidate_cached_lists_before_write(self):
++        source = (PSP / "runtime/sdl_psp.c").read_text()
++        names = ("SDL_DestroyTexture", "SDL_UpdateTexture", "psp_sdl_write_atlas",
++                 "psp_sdl_update_indexed_palette", "psp_sdl_masked_overlay")
++        for name in names:
++            with self.subTest(name=name):
++                match = re.search(r"\b" + name + r"\([^;]*?\)\s*\{(.*?)\n\}", source, re.S)
++                self.assertIsNotNone(match)
++                self.assertIn("ui_invalidate_texture(", match.group(1))
++
++    def test_probe_replays_lists_and_compares_pixels(self):
++        with tempfile.TemporaryDirectory() as work:
++            result = subprocess.run(["make", "-n", "ge-call-probe", f"BUILD={work}/build"],
++                                    cwd=PSP, text=True, capture_output=True)
++            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
++            self.assertIn("ge_call_probe.c", result.stdout)
++        probe = (PSP / "tests/ge_call_probe.c").read_text()
++        for term in ("sceGuStart(GU_CALL", "sceGuCallList", "sceGuSync", "memcmp"):
++            self.assertIn(term, probe)
++
++
++if __name__ == "__main__":
++    unittest.main()
+--- /dev/null
++++ b/tests/test_ground_budget.py
+@@ -0,0 +1,107 @@
++import subprocess
++import tempfile
++import unittest
++from pathlib import Path
++
++PSP = Path(__file__).resolve().parents[1]
++V = PSP.parents[1] / "v_linux/v/vnew"
++
++
++class GroundBudgetTest(unittest.TestCase):
++    def test_build_cache_limit_cannot_reuse_prefix_matched_build(self):
++        cmd = ["make", "-s", "--eval=print-build:;@echo $(BUILD)", "print-build"]
++        for build, limit in (("build/try-ground-cache-128", "12"),
++                             ("build/try-ground-cache-128", "0")):
++            result = subprocess.run(cmd + [f"BUILD={build}", f"GROUND_CACHE_KIB={limit}"],
++                                    cwd=PSP, text=True, capture_output=True)
++            self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
++        for build in ("build/try-ground-cache-128",):
++            result = subprocess.run(cmd + [f"BUILD={build}", "GROUND_CACHE_KIB=128"],
++                                    cwd=PSP, text=True, capture_output=True)
++            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
++            self.assertEqual(result.stdout.strip(), build)
++
++    def test_preflight_actual_page_bytes_current_frame_and_fallback(self):
++        source = (PSP / "runtime/map_background_psp.v").read_text()
++        source = source[:source.index("\nfn (e Exporter) psp_draw_ground_cell")]
++        with tempfile.TemporaryDirectory() as work:
++            root = Path(work)
++            (root / "ground.v").write_text(source)
++            (root / "stub.h").write_text("""
++#include <stdint.h>
++static unsigned long limit = 3328;
++static unsigned long reported;
++static int loads, destroys, fail_load;
++static void psp_test_limit(unsigned long bytes) { limit = bytes; }
++static void psp_test_failure(int fail) { fail_load = fail; }
++static int psp_test_loads(void) { return loads; }
++static int psp_test_destroys(void) { return destroys; }
++static unsigned long psp_ground_cache_limit(void) { return limit; }
++static void psp_ground_cache_report(unsigned long bytes) { reported = bytes; }
++static unsigned long psp_test_reported(void) { return reported; }
++static void *psp_sdl_load_ground_page(void *r, const char *path, int offset,
++                                      int w, int h, unsigned char *palette) {
++    (void)r;(void)path;(void)w;(void)h;(void)palette; loads++;
++    return fail_load ? 0 : (void *)(uintptr_t)offset;
++}
++static void SDL_DestroyTexture(void *p) { (void)p; destroys++; }
++static int psp_sdl_update_indexed_palette(void *p, const unsigned char *a) { (void)p;(void)a;return 0; }
++""")
++            (root / "main.v").write_text("""
++module main
++import core.gamescript
++#include "stub.h"
++struct XnbTexture { pixels []u8 }
++struct PspGroundBlock { offset int; area gamescript.Rect }
++fn shade_xnb_gamma_into(_ XnbTexture, _ gamescript.GameTone, _ int, _ int, mut out []u8) {}
++fn C.SDL_DestroyTexture(voidptr)
++fn C.psp_sdl_update_indexed_palette(voidptr, voidptr) int
++fn C.psp_test_failure(int)
++fn C.psp_test_loads() int
++fn C.psp_test_destroys() int
++fn C.psp_test_reported() usize
++fn C.psp_test_limit(usize)
++fn main() {
++    assert psp_ground_page_bytes(16, 16) == 2304
++    assert psp_ground_page_bytes(512, 512) == 264192
++    mut c := PspGroundCache{}
++    a := PspGroundBlock{1, gamescript.Rect{0, 0, 1, 1}}
++    b := PspGroundBlock{2, gamescript.Rect{0, 0, 1, 1}}
++    one := c.texture(voidptr(1), 'file', a, 1, gamescript.tone_zero, 100)
++    assert one != voidptr(0) && c.resident_bytes == 2304
++    assert C.psp_test_reported() == 2304
++    // Same-frame pages are pinned: caller gets nil and draws original tiles.
++    assert c.texture(voidptr(1), 'file', b, 1, gamescript.tone_zero, 100) == voidptr(0)
++    assert c.resident_bytes == 2304
++    assert C.psp_test_loads() == 1 && C.psp_test_destroys() == 0
++    // A previous-frame page may be destroyed after the renderer fence.
++    assert c.texture(voidptr(1), 'file', b, 2, gamescript.tone_zero, 100) != voidptr(0)
++    assert c.resident_bytes == 2304
++    assert C.psp_test_destroys() == 1
++    c.trim(0, true)
++    assert c.resident_bytes == 0
++    assert C.psp_test_reported() == 0
++    C.psp_test_failure(1)
++    assert c.texture(voidptr(1), 'file', a, 3, gamescript.tone_zero, 100) == voidptr(0)
++    assert c.resident_bytes == 0
++    C.psp_test_failure(0)
++    assert c.texture(voidptr(1), 'file', a, 3, gamescript.tone_zero, 100) != voidptr(0)
++    assert c.resident_bytes == 2304
++    c.trim(0, true)
++    C.psp_test_limit(0)
++    assert c.texture(voidptr(1), 'file', a, 4, gamescript.tone_zero, 100) != voidptr(0)
++    assert c.texture(voidptr(1), 'file', b, 4, gamescript.tone_zero, 100) != voidptr(0)
++    assert C.psp_test_reported() == 4608
++    c.trim(0, true)
++    assert C.psp_test_reported() == 0
++}
++""".replace("struct PspGroundBlock { offset int; area gamescript.Rect }",
++            "struct PspGroundBlock {\\n offset int\\n area gamescript.Rect\\n }".replace("\\n", "\n")))
++            paths = f"{root}|{PSP.parents[1]}|@vlib|@vmodules"
++            run = subprocess.run([V, "-cc", "cc", "-cflags", f"-I{root}", "-path", paths,
++                                  "run", root], cwd=PSP.parents[1], text=True, capture_output=True)
++            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
++
++
++if __name__ == "__main__":
++    unittest.main()
+--- a/tests/test_indexed_cg_stream.py
++++ b/tests/test_indexed_cg_stream.py
+@@ -23,10 +23,20 @@
+ #include <string.h>
+ #include "psp_render.h"
+ #define PAGE_SIZE 512
++#define GU_PSM_T4 4
+ #define GU_PSM_T8 5
+ #define GC_MALLOC_ATOMIC_UNCOLLECTABLE(bytes) memalign(64, bytes)
+ #define sceKernelDcacheWritebackRange(ptr, size) ((void)(ptr), (void)(size))
+ static size_t psp_texture_bytes;
++static size_t max_read_bytes;
++static size_t monitored_fread(void *ptr, size_t size, size_t count, FILE *file)
++{
++    size_t bytes = size * count;
++    if (bytes > max_read_bytes)
++        max_read_bytes = bytes;
++    return fread(ptr, size, count, file);
++}
++#define fread monitored_fread
+ """ + page + texture + math + indexed + """
+ void psp_render_texture_destroy(PspRenderTexture *texture)
+ {
+@@ -62,6 +72,7 @@
+     rewind(file);
+     PspRenderTexture *stream = psp_render_read_indexed_texture(file, &w, &h);
+     assert(stream && w == W && h == H && stream->page_columns == 2);
++    assert(max_read_bytes <= 2560);
+     assert(psp_texture_bytes == 395264);
+     PspRenderTexture *memory = psp_render_texture_indexed(indices, palette, W, H, W, H);
+     assert(memory);
+@@ -78,19 +89,45 @@
+     assert(psp_texture_bytes == 0);
+     fclose(file);
+ 
+-    const uint16_t dimensions[2] = {160, 160};
++    const uint16_t dimensions[2] = {160, 159};
+     file = tmpfile();
+     assert(file);
+     assert(fwrite("PT8S", 4, 1, file) == 1);
+     assert(fwrite(dimensions, sizeof(dimensions), 1, file) == 1);
+     assert(fwrite(palette, sizeof(palette), 1, file) == 1);
+-    assert(fwrite(indices, 160 * 160, 1, file) == 1);
++    assert(fwrite(indices, 160 * 159, 1, file) == 1);
+     rewind(file);
+     stream = psp_render_read_indexed_texture(file, &w, &h);
+-    assert(stream && w == 160 && h == 160 && stream->page_columns == 1);
++    assert(stream && w == 160 && h == 159 && stream->page_columns == 1);
+     assert(psp_texture_bytes == 256 * 256 + 1024);
+     for (int y = 0; y < h; ++y)
+         assert(!memcmp((uint8_t *)stream->pages[0].pixels + y * 256, indices + y * w, w));
++    psp_render_texture_destroy(stream);
++    assert(psp_texture_bytes == 0);
++    fclose(file);
++
++    const uint16_t t4_dimensions[2] = {5, 3};
++    const uint8_t t4_rows[9] = {0x21,0x43,0x05, 0x76,0x98,0x0a, 0xcb,0xed,0x0f};
++    file = tmpfile();
++    assert(file);
++    assert(fwrite("PT4S", 4, 1, file) == 1);
++    assert(fwrite(t4_dimensions, sizeof(t4_dimensions), 1, file) == 1);
++    assert(fwrite(palette, sizeof(palette), 1, file) == 1);
++    assert(fwrite(t4_rows, sizeof(t4_rows) - 1, 1, file) == 1);
++    rewind(file);
++    assert(!psp_render_read_indexed_texture(file, &w, &h));
++    assert(psp_texture_bytes == 0);
++    assert(fseek(file, 0, SEEK_END) == 0 && fputc(t4_rows[8], file) != EOF);
++    rewind(file);
++    stream = psp_render_read_indexed_texture(file, &w, &h);
++    assert(stream && w == 5 && h == 3 && stream->format == GU_PSM_T4);
++    assert(stream->pages[0].pitch == 32 && psp_texture_bytes == 1088);
++    for (int y = 0; y < 3; ++y) {
++        uint8_t *row = (uint8_t *)stream->pages[0].pixels + y * 16;
++        assert(!memcmp(row, t4_rows + y * 3, 3));
++        for (int x = 3; x < 16; ++x) assert(row[x] == 0);
++    }
++    assert(!memcmp(stream->pages[0].palette, palette, sizeof(palette)));
+     psp_render_texture_destroy(stream);
+     assert(psp_texture_bytes == 0);
+     fclose(file);
+--- /dev/null
++++ b/tests/test_mask_vfpu_contract.py
+@@ -0,0 +1,46 @@
++import subprocess
++import tempfile
++import unittest
++from pathlib import Path
++
++TESTS = Path(__file__).resolve().parent
++
++
++class MaskVFPUContractTest(unittest.TestCase):
++    def test_group_sums_match_scalar_for_full_byte_range_and_both_row_types(self):
++        fixture = r'''
++#include <assert.h>
++#include <stdint.h>
++#include "mask_alpha_contract.h"
++int main(void) {
++    uint8_t top[5], bottom[5], alpha[256];
++    uint32_t sums[4];
++    for (int i = 0; i < 256; ++i) alpha[i] = (i * 73 + 19) & 255;
++    for (int k = 0; k < 65536; ++k) {
++        for (int j = 0; j < 5; ++j) {
++            top[j] = (k + j * 41) & 255;
++            bottom[j] = ((k >> 8) + j * 61) & 255;
++        }
++        mask_alpha_group_sums(top, 0, alpha, sums);
++        for (int j = 0; j < 3; ++j) assert((sums[j] >> 2) == alpha[top[j]]);
++        assert((sums[3] >> 2) == (unsigned)(alpha[top[3]] + alpha[top[4]]) / 2);
++        mask_alpha_group_sums(top, bottom, alpha, sums);
++        for (int j = 0; j < 3; ++j)
++            assert((sums[j] >> 2) == (unsigned)(alpha[top[j]] + alpha[bottom[j]]) / 2);
++        assert((sums[3] >> 2) == (unsigned)(alpha[top[3]] + alpha[top[4]] +
++            alpha[bottom[3]] + alpha[bottom[4]]) / 4);
++        for (int j = 0; j < 4; ++j) assert(sums[j] <= 1020);
++    }
++}
++'''
++        with tempfile.TemporaryDirectory() as work:
++            src = Path(work) / "fixture.c"
++            out = Path(work) / "fixture"
++            src.write_text(fixture)
++            subprocess.run(["cc", "-std=c99", "-Wall", "-Wextra", "-Werror",
++                            "-I", TESTS, src, "-o", out], check=True)
++            subprocess.run([out], check=True)
++
++
++if __name__ == "__main__":
++    unittest.main()
+--- /dev/null
++++ b/tests/test_native_blue_stream.py
+@@ -0,0 +1,155 @@
++import shutil
++import subprocess
++import tempfile
++import unittest
++from pathlib import Path
++
++from test_prepare_textures import make_texture
++
++PSP = Path(__file__).resolve().parents[1]
++V = PSP.parents[1] / "v_linux/v/vnew"
++
++
++class NativeBlueStreamTest(unittest.TestCase):
++    def test_native_build_uses_distinct_staging_and_rejects_reuse(self):
++        cmd = ["make", "-s", "--eval=print-build:;@echo $(BUILD)", "print-build",
++               "BUILD=build/blue-fixture"]
++        native = subprocess.run(cmd + ["NATIVE_BLUE=1"], cwd=PSP, capture_output=True, text=True)
++        self.assertEqual(native.returncode, 0, native.stdout + native.stderr)
++        self.assertEqual(native.stdout.strip(), "build/blue-fixture-native-blue")
++        plain = subprocess.run(cmd[:-1] + ["BUILD=build/blue-fixture-native-blue", "NATIVE_BLUE=0"],
++                               cwd=PSP, capture_output=True, text=True)
++        self.assertNotEqual(plain.returncode, 0)
++
++    def test_native_loader_is_reachable_from_plain_texture_loader(self):
++        with tempfile.TemporaryDirectory() as work:
++            root = Path(work)
++            shutil.copytree(PSP.parent / "linux_sdl2/src", root / "vsrc")
++            shutil.copyfile(PSP / "runtime/wme_view_psp.v", root / "vsrc/wme_view.v")
++            subprocess.run(["python3", PSP / "runtime/adapt_texture_sources.py", root / "vsrc"], check=True)
++            boot = (root / "vsrc/wme_boot.v").read_text()
++            loader = boot.split("fn (mut assets GameAssets) load_plain", 1)[1].split(
++                "fn (mut assets GameAssets) upload", 1)[0]
++            self.assertIn("assets.psp_native_blue(resolved)", loader)
++            self.assertIn("assets.textures[resolved] = native", loader)
++            self.assertIn("assets.psp_touch_texture(resolved)", loader)
++            self.assertIn("'pictures/b0'", loader)
++
++    def test_t4_build_has_own_staging_and_rejects_reuse(self):
++        cmd = ["make", "-s", "--eval=print-build:;@echo $(BUILD)", "print-build"]
++        native = subprocess.run(cmd + ["BUILD=build/t4-fixture", "T4_PILOT=1"],
++                                cwd=PSP, capture_output=True, text=True)
++        self.assertEqual(native.returncode, 0, native.stdout + native.stderr)
++        self.assertEqual(native.stdout.strip(), "build/t4-fixture-t4-pilot")
++        plain = subprocess.run(cmd + ["BUILD=build/t4-fixture-t4-pilot", "T4_PILOT=0"],
++                               cwd=PSP, capture_output=True, text=True)
++        self.assertNotEqual(plain.returncode, 0)
++
++    def test_combined_build_paths_cannot_be_reused_with_any_flag_disabled(self):
++        cmd = ["make", "-s", "--eval=print-build:;@echo $(BUILD)", "print-build"]
++        mixed = "BUILD=build/combined-cg-tiles-native-blue-t4-pilot"
++        for flags in (
++            ["CG_TILES=0", "NATIVE_BLUE=1", "T4_PILOT=1"],
++            ["CG_TILES=1", "NATIVE_BLUE=0", "T4_PILOT=1"],
++            ["CG_TILES=1", "NATIVE_BLUE=1", "T4_PILOT=0"],
++        ):
++            result = subprocess.run(cmd + [mixed] + flags, cwd=PSP, capture_output=True, text=True)
++            self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
++
++    def test_native_loader_falls_back_on_absent_bad_or_failed_sidecar(self):
++        with tempfile.TemporaryDirectory() as work:
++            root = Path(work)
++            shutil.copyfile(PSP / "runtime/native_blue_psp.v", root / "native_blue_psp.v")
++            (root / "gc_stub.c").write_text("""
++#include <stddef.h>
++static size_t available = 8000000;
++size_t psp_gc_free_bytes(void) { return available; }
++void psp_test_set_free(size_t bytes) { available = bytes; }
++""")
++            (root / "main.v").write_text("""
++module main
++import core.gamescript
++#include "gc_stub.c"
++fn C.psp_test_set_free(usize)
++struct XnbTexture {
++    w int
++    h int
++    atlas_offset int
++}
++struct GameTexture {
++    texture voidptr
++    w int
++    h int
++}
++struct GameAssets {
++mut:
++    attempts int
++}
++fn psp_atlas_header(path string) !XnbTexture {
++    if path.starts_with('bad/') { return error('bad header') }
++    if path.starts_with('missing/') { return XnbTexture{} }
++    return XnbTexture{340, 758, 64}
++}
++fn (mut a GameAssets) psp_load_atlas(path string, image XnbTexture, _ gamescript.GameTone, _ int, _ int, _ voidptr) !voidptr {
++    a.attempts++
++    if path.starts_with('failed/') { return error('out of memory') }
++    assert image.w == 340 && image.h == 758
++    return voidptr(42)
++}
++fn main() {
++    mut a := GameAssets{}
++    assert !psp_native_blue_budget(3757055)
++    assert psp_native_blue_budget(3757056)
++    C.psp_test_set_free(3757055)
++    assert a.psp_native_blue('good/pictures/cg_blue.xnb') == none
++    assert a.attempts == 0
++    C.psp_test_set_free(8000000)
++    assert a.psp_native_blue('other/pictures/cg_red.xnb') == none
++    assert a.psp_native_blue('missing/pictures/cg_blue.xnb') == none
++    assert a.psp_native_blue('bad/pictures/cg_blue.xnb') == none
++    assert a.psp_native_blue('failed/pictures/cg_blue.xnb') == none
++    assert a.attempts == 1
++    t := a.psp_native_blue('good/pictures/cg_blue.xnb') or { panic('missing native blue') }
++    assert t.w == 340 && t.h == 758 && t.texture == voidptr(42)
++    assert a.attempts == 2
++}
++""")
++            paths = f"{root}|{PSP.parents[1]}|@vlib|@vmodules"
++            result = subprocess.run([V, "-cc", "cc", "-cflags", f"-I{root}",
++                                     "-path", paths, "run", root],
++                                    cwd=PSP.parents[1], capture_output=True, text=True)
++            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
++
++    def test_native_header_validates_full_payload_and_does_not_change_other_images(self):
++        with tempfile.TemporaryDirectory() as work:
++            root = Path(work)
++            for name in ("xnb_psp.v", "xnb_lzx_psp.v"):
++                shutil.copyfile(PSP / "runtime" / name, root / name)
++            pictures = root / "pictures"
++            pictures.mkdir()
++            payload = make_texture(340, 758)
++            (pictures / "cg_blue.xnb.native").write_bytes(payload)
++            (pictures / "other.xnb.native").write_bytes(payload)
++            (pictures / "broken.xnb.native").write_bytes(payload[:-1])
++            (root / "main.v").write_text("""
++module main
++import os
++fn main() {
++    root := os.args[1] + '/pictures/'
++    blue := psp_atlas_header(root + 'cg_blue.xnb.native') or { panic(err) }
++    assert blue.w == 340 && blue.h == 758 && blue.atlas_offset > 0
++    other := psp_atlas_header(root + 'other.xnb.native') or { panic(err) }
++    assert other.atlas_offset == 0
++    // A truncated sidecar must never be treated as a valid native payload.
++    os.write_file_array(root + 'cg_blue.xnb.native', os.read_bytes(root + 'broken.xnb.native')!)!
++    broken := psp_atlas_header(root + 'cg_blue.xnb.native') or { XnbTexture{} }
++    assert broken.atlas_offset == 0
++}
++""")
++            result = subprocess.run([V, "-cc", "cc", "run", root, root],
++                                    cwd=PSP.parents[1], capture_output=True, text=True)
++            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
++
++
++if __name__ == "__main__":
++    unittest.main()
+--- a/tests/test_prepare_textures.py
++++ b/tests/test_prepare_textures.py
+@@ -34,6 +34,22 @@
+         source = make_texture(320, 240)
+         converted = resize_texture(source, Path("pictures/cg_niko.xnb"))
+         self.assert_storage(converted, (240, 180), (320, 240))
++
++    def test_native_blue_sidecar_is_opt_in_and_keeps_original_with_fallback(self):
++        source = make_texture(340, 758)
++        with tempfile.TemporaryDirectory() as work:
++            root = Path(work)
++            path = root / "source/pictures/cg_blue.xnb"
++            path.parent.mkdir(parents=True)
++            path.write_bytes(source)
++            stage_content(root / "source", root / "default")
++            stage_content(root / "source", root / "native", native_blue=True)
++            fallback = root / "default/pictures/cg_blue.xnb"
++            candidate = root / "native/pictures/cg_blue.xnb"
++            self.assertFalse(fallback.with_suffix(".xnb.native").exists())
++            self.assertEqual(candidate.read_bytes(), fallback.read_bytes())
++            self.assert_storage(candidate.read_bytes(), (81, 180), (340, 758))
++            self.assertEqual(candidate.with_suffix(".xnb.native").read_bytes(), source)
+ 
+     def test_atlas_is_reduced_without_changing_logical_coordinates(self):
+         source = make_texture(424, 276)
+@@ -89,6 +105,39 @@
+             self.assertEqual(indexed[4 + index * 4:8 + index * 4], b"\x11\x33\x55\xff")
+         self.assertEqual(len(indexed[1028:]), 320 * 240)
+ 
++    def test_t4_preserves_odd_rows_and_rejects_too_many_exact_colors(self):
++        source = bytearray(make_texture(5, 3))
++        offset = texture_offset(source) + 20
++        colors = [bytes((i, 2 * i, 3 * i, 255)) for i in range(1, 16)]
++        source[offset:] = b"".join(colors)
++        packed = indexed_texture(source, sprite=True, four_bit=True)
++        self.assertEqual(packed[:8], struct.pack("<4sHH", b"PT4S", 5, 3))
++        self.assertEqual(packed[8:12], b"\0\0\0\0")
++        self.assertEqual(packed[1032:], bytes((0x21, 0x43, 0x05, 0x76, 0x98, 0x0a, 0xcb, 0xed, 0x0f)))
++        for i, color in enumerate(colors, 1):
++            self.assertEqual(packed[8 + 4*i:12 + 4*i], color)
++        large = bytearray(make_texture(4, 4))
++        offset = texture_offset(large) + 20
++        large[offset:] = b"".join(bytes((i, i, i, 255)) for i in range(16))
++        self.assertIsNone(indexed_texture(large, sprite=True, four_bit=True))
++
++    def test_t4_pilot_is_opt_in_and_keeps_rgba_fallback(self):
++        source = make_texture(320, 240)
++        with tempfile.TemporaryDirectory() as work:
++            root = Path(work)
++            path = root / "source/pictures/b0.xnb"
++            path.parent.mkdir(parents=True)
++            path.write_bytes(source)
++            stage_content(root / "source", root / "normal")
++            stage_content(root / "source", root / "t4", t4_pilot=True)
++            normal = root / "normal/pictures/b0.xnb"
++            pilot = root / "t4/pictures/b0.xnb"
++            self.assertEqual(normal.read_bytes(), pilot.read_bytes())
++            self.assertFalse(normal.with_suffix(".xnb.pt8").exists())
++            sidecar = pilot.with_suffix(".xnb.pt8").read_bytes()
++            self.assertEqual(sidecar[:8], struct.pack("<4sHH", b"PT4S", 320, 240))
++            self.assertEqual(len(sidecar), 8 + 1024 + 320 * 240 // 2)
++
+     def test_zoom_sidecar_keeps_native_pixels_for_two_pages(self):
+         source = make_texture(640, 480)
+         indexed = indexed_texture(source)

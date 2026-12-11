@@ -1,0 +1,873 @@
+--- a/runtime/psp_render.c
++++ b/runtime/psp_render.c
+@@ -1100,7 +1100,9 @@
+ 
+ int psp_render_texture_update_palette(PspRenderTexture *texture, const uint32_t *palette)
+ {
+-    if (!texture || texture->format != GU_PSM_T8 || !palette)
++    /* A paged PT8P texture owns one palette per band; replacing them all with a
++       single palette would silently corrupt every page but the first. */
++    if (!texture || texture->format != GU_PSM_T8 || !palette || texture->page_rows != 1)
+         return -1;
+     if (list_open && (list_samples_ram || batch_kind == 1))
+         finish_list();
+@@ -1116,6 +1118,105 @@
+     return 0;
+ }
+ 
++/* Experimental PT8P paged CG support.  A 512x512 GE page cannot hold a tall
++   CG such as cg_blue (340x758), so this path allocates one row band per page.
++   It is deliberately not wired into the game yet: an unvalidated loader must
++   not change shipped visuals or the 32 MiB budget. */
++static PspRenderTexture *create_indexed_pages(int width, int height, int page_height,
++                                              int page_count)
++{
++    enum { MAX_INDEXED_PAGES = 512 };
++    if (width <= 0 || height <= 0 || width > PAGE_SIZE || page_height <= 0 ||
++        page_height > PAGE_SIZE || page_count <= 0 || page_count > MAX_INDEXED_PAGES ||
++        page_count != (height + page_height - 1) / page_height)
++        return NULL;
++    PspRenderTexture *texture = calloc(1, sizeof(*texture) + page_count * sizeof(TexturePage));
++    if (!texture)
++        return NULL;
++    texture->width = width;
++    texture->height = height;
++    texture->pixel_width = texture->stored_width = width;
++    texture->pixel_height = texture->stored_height = height;
++    texture->format = GU_PSM_T8;
++    texture->page_columns = 1;
++    texture->page_rows = page_count;
++    texture->page_height = page_height;
++    texture->pages = (TexturePage *)(texture + 1);
++    for (int page_row = 0; page_row < page_count; ++page_row) {
++        int rows = smaller(page_height, height - page_row * page_height);
++        TexturePage *page = &texture->pages[page_row];
++        page->width = next_power_of_two(width);
++        page->height = next_power_of_two(rows);
++        page->pitch = page->width < 16 ? 16 : page->width;
++        page->format = GU_PSM_T8;
++        size_t index_bytes = (size_t)page->pitch * page->height;
++        size_t palette_offset = (index_bytes + 63) & ~(size_t)63;
++        page->bytes = palette_offset + 256 * sizeof(uint32_t);
++        page->pixels = memalign(64, page->bytes);
++        page->native_pixels = page->pixels != NULL;
++        if (!page->pixels)
++            page->pixels = GC_MALLOC_ATOMIC_UNCOLLECTABLE(page->bytes);
++        if (!page->pixels) {
++            psp_render_texture_destroy(texture);
++            return NULL;
++        }
++        memset(page->pixels, 0, palette_offset);
++        page->palette = (uint32_t *)((uint8_t *)page->pixels + palette_offset);
++        psp_texture_bytes += page->bytes;
++    }
++    return texture;
++}
++
++PspRenderTexture *psp_render_read_indexed_pages(FILE *file, int *width, int *height)
++{
++    /* PT8P: "PT8P", logical/stored W/H, band height, page count, then one
++       1024-byte RGBA palette and W*rows index bytes per band. */
++    struct {
++        char magic[4];
++        uint16_t width, height, stored_width, stored_height, page_height, page_count;
++    } header;
++    if (fread(&header, sizeof(header), 1, file) != 1 ||
++        memcmp(header.magic, "PT8P", 4) != 0 ||
++        header.width == 0 || header.height == 0 ||
++        header.stored_width != header.width || header.stored_height != header.height ||
++        header.width > PAGE_SIZE || header.height > 8192 ||
++        header.page_height == 0 || header.page_height > PAGE_SIZE ||
++        header.page_count == 0 ||
++        header.page_count != (header.height + header.page_height - 1) / header.page_height)
++        return NULL;
++    PspRenderTexture *texture = create_indexed_pages(header.width, header.height,
++                                                     header.page_height, header.page_count);
++    if (!texture)
++        return NULL;
++    uint32_t palette[256];
++    uint8_t row[PAGE_SIZE];
++    for (int page_row = 0; page_row < header.page_count; ++page_row) {
++        TexturePage *page = &texture->pages[page_row];
++        if (fread(palette, sizeof(palette), 1, file) != 1) {
++            psp_render_texture_destroy(texture);
++            return NULL;
++        }
++        memcpy(page->palette, palette, sizeof(palette));
++        int rows = smaller(header.page_height, header.height - page_row * header.page_height);
++        for (int line = 0; line < rows; ++line) {
++            if (fread(row, header.width, 1, file) != 1) {
++                psp_render_texture_destroy(texture);
++                return NULL;
++            }
++            memcpy((uint8_t *)page->pixels + (size_t)line * page->pitch, row, header.width);
++        }
++        sceKernelDcacheWritebackRange(page->pixels, page->bytes);
++    }
++#if PSP_PERF
++    perf_stats.upload_bytes += (uint64_t)header.width * header.height +
++                               (uint64_t)1024 * header.page_count;
++    sample_texture_peaks();
++#endif
++    *width = header.width;
++    *height = header.height;
++    return texture;
++}
++
+ void psp_render_texture_update(PspRenderTexture *texture, const uint32_t *pixels)
+ {
+     if (!texture || texture->is_target || texture->format != GU_PSM_8888 || !pixels) {
+--- a/runtime/psp_render.h
++++ b/runtime/psp_render.h
+@@ -79,6 +79,8 @@
+                                             int width, int height, int pixel_width, int pixel_height);
+ int psp_render_texture_update_palette(PspRenderTexture *texture, const uint32_t *palette);
+ PspRenderTexture *psp_render_read_indexed_texture(FILE *file, int *width, int *height);
++/* Experimental PT8P paged T8 reader; not called by the game yet. */
++PspRenderTexture *psp_render_read_indexed_pages(FILE *file, int *width, int *height);
+ PspRenderTexture *psp_render_load_cg_tiles(const char *path, int *width, int *height);
+ 
+ /* Creates a 16-bit render target in EDRAM. The logical size is width x height;
+--- a/runtime/SDL2/SDL.h
++++ b/runtime/SDL2/SDL.h
+@@ -105,6 +105,7 @@
+ int psp_sdl_upload_texture_rows(SDL_Texture *texture, const void *pixels, int w, int h, int page_height);
+ SDL_Texture *psp_sdl_load_cg_tiles(SDL_Renderer *renderer, const char *path, int *w, int *h);
+ SDL_Texture *psp_sdl_load_indexed_texture(SDL_Renderer *renderer, const char *path, int *w, int *h);
++SDL_Texture *psp_sdl_load_indexed_pages(SDL_Renderer *renderer, const char *path, int *w, int *h);
+ SDL_Texture *psp_sdl_load_ground_page(SDL_Renderer *renderer, const char *path, int offset,
+                                       int w, int h, uint8_t *palette);
+ void psp_sdl_draw_ground_page(SDL_Renderer *renderer, SDL_Texture *texture, int sx, int sy,
+--- a/runtime/sdl_psp.c
++++ b/runtime/sdl_psp.c
+@@ -593,6 +593,24 @@
+     return texture;
+ }
+ 
++SDL_Texture *psp_sdl_load_indexed_pages(SDL_Renderer *target, const char *path, int *w, int *h)
++{
++    FILE *file = fopen(path, "rb");
++    if (!file)
++        return NULL;
++    PspRenderTexture *render = psp_render_read_indexed_pages(file, w, h);
++    fclose(file);
++    if (!render)
++        return NULL;
++    SDL_Texture *texture = SDL_CreateTexture(target, SDL_PIXELFORMAT_RGBA32,
++                                             SDL_TEXTUREACCESS_STATIC, *w, *h);
++    if (texture)
++        texture->render = render;
++    else
++        psp_render_texture_destroy(render);
++    return texture;
++}
++
+ SDL_Texture *psp_sdl_load_ground_page(SDL_Renderer *target, const char *path, int offset,
+                                       int w, int h, uint8_t *palette)
+ {
+--- /dev/null
++++ b/tests/test_cg_page_plan.py
+@@ -0,0 +1,89 @@
++import struct
++import sys
++import tempfile
++import unittest
++from pathlib import Path
++
++TOOLS = Path(__file__).resolve().parents[1] / "tools"
++sys.path.insert(0, str(TOOLS))
++import cg_page_plan
++
++
++def rgba(*colors, repeat=1):
++    return b"".join(bytes(color) for color in colors) * repeat
++
++
++class CgPagePlanTest(unittest.TestCase):
++    def test_rgba_pages_are_bounded_and_lossless_by_construction(self):
++        self.assertEqual(cg_page_plan.rgba_page_bytes(340, 758, 256), (3, 512 * 256 * 4 * 2 + 512 * 256 * 4))
++        pages, total = cg_page_plan.rgba_page_bytes(512, 512, 512)
++        self.assertEqual((pages, total), (1, 512 * 512 * 4))
++
++    def test_indexed_plan_reserves_transparent_index_and_exact_palette(self):
++        pixels = rgba((1, 2, 3, 255), (4, 5, 6, 255), (7, 8, 9, 255), (10, 11, 12, 255))
++        plan = cg_page_plan.plan_indexed(pixels, 4, 1, page_height=1)
++        self.assertEqual(len(plan.pages), 1)
++        page = plan.pages[0]
++        self.assertEqual(page.exact_pixels, 4)
++        self.assertEqual(page.max_error, 0)
++        self.assertEqual(page.palette[:4], b"\0\0\0\0")
++        self.assertLess(max(page.indices), 256)
++        # One 4-pixel (16-byte index) page pads to a 64-byte palette offset.
++        self.assertEqual(plan.total_bytes, 64 + 1024)
++
++    def test_indexed_plan_uses_a_separate_palette_per_band(self):
++        # The same RGBA value can receive different indices in different bands.
++        top = rgba((255, 0, 0, 255), (0, 255, 0, 255))
++        bottom = rgba((0, 0, 255, 255), (255, 255, 0, 255))
++        plan = cg_page_plan.plan_indexed(top + bottom, 2, 2, page_height=1)
++        self.assertEqual(len(plan.pages), 2)
++        self.assertNotEqual(plan.pages[0].palette, plan.pages[1].palette)
++
++    def test_indexed_plan_reports_quantisation_when_a_band_exceeds_256_colors(self):
++        colors = [bytes((i & 255, (i >> 8) & 255, 0, 255)) for i in range(300)]
++        plan = cg_page_plan.plan_indexed(b"".join(colors), 300, 1, page_height=1)
++        page = plan.pages[0]
++        self.assertLess(page.exact_pixels, 300)
++        self.assertGreater(page.max_error, 0)
++        self.assertLess(page.max_error, 256)
++        self.assertEqual(len(page.palette), 1024)
++
++    def test_partial_last_band_and_page_count(self):
++        pixels = rgba((1, 2, 3, 255), repeat=340 * 10)
++        plan = cg_page_plan.plan_indexed(pixels, 340, 10, page_height=4)
++        self.assertEqual([p.rows for p in plan.pages], [4, 4, 2])
++        self.assertEqual(plan.exact_pixels, 340 * 10)
++        # 512x4 plus 512x4 plus 512x2 pages, each with a 1024-byte palette.
++        self.assertEqual(plan.total_bytes, (512 * 4 + 1024) * 2 + (512 * 2 + 1024))
++
++    def test_pt8p_container_has_header_and_per_page_palette(self):
++        pixels = rgba((1, 2, 3, 255), (4, 5, 6, 255), repeat=6)
++        plan = cg_page_plan.plan_indexed(pixels, 2, 6, page_height=3)
++        with tempfile.TemporaryDirectory() as work:
++            output = Path(work) / "cg.xnb.pt8p"
++            size = cg_page_plan.write_pt8p(plan, output)
++            data = output.read_bytes()
++        self.assertEqual(size, len(data))
++        magic, width, height, stored_w, stored_h, page_height, page_count = \
++            cg_page_plan.PT8P_HEADER.unpack_from(data)
++        self.assertEqual((magic, width, height, stored_w, stored_h, page_height, page_count),
++                         (b"PT8P", 2, 6, 2, 6, 3, 2))
++        cursor = cg_page_plan.PT8P_HEADER.size
++        for page in plan.pages:
++            self.assertEqual(data[cursor:cursor + 1024], page.palette)
++            cursor += 1024
++            self.assertEqual(data[cursor:cursor + len(page.indices)], page.indices)
++            cursor += len(page.indices)
++        self.assertEqual(cursor, len(data))
++
++    def test_invalid_geometry_is_rejected(self):
++        with self.assertRaises(ValueError):
++            cg_page_plan.plan_indexed(b"\0\0\0\0" * 4, 5, 4, page_height=1)
++        with self.assertRaises(ValueError):
++            cg_page_plan.rgba_page_bytes(513, 1, 1)
++        with self.assertRaises(ValueError):
++            cg_page_plan.plan_indexed(b"\0\0\0\0", 1, 1, page_height=0)
++
++
++if __name__ == "__main__":
++    unittest.main()
+--- /dev/null
++++ b/tests/test_ge_alpha_mask.py
+@@ -0,0 +1,103 @@
++import subprocess
++import tempfile
++import unittest
++from pathlib import Path
++
++RUNTIME = Path(__file__).resolve().parents[1] / "runtime"
++
++
++class MaskAlphaTest(unittest.TestCase):
++    def test_five_to_four_alpha_filter_is_bit_exact_and_page_bounded(self):
++        source = (RUNTIME / "psp_render.c").read_text()
++        constants = source[source.index("enum {\n    MASK_WIDTH"):source.index("\nPspRenderTexture *psp_render_masked_overlay_create")]
++        alpha = source[source.index("static inline void set_mask_alpha"):
++                       source.index("\nint psp_render_read(")]
++        fixture = """
++#include <assert.h>
++#include <stdint.h>
++#include <stdlib.h>
++#include <string.h>
++typedef struct {
++    int pitch;
++    size_t bytes;
++    void *pixels;
++} TexturePage;
++typedef struct {
++    int page_rows;
++    TexturePage *pages;
++} PspRenderTexture;
++static int list_open, list_samples_ram, batch_kind;
++static int writebacks;
++static void finish_list(void) { }
++#define sceKernelDcacheWritebackRange(ptr, size) ((void)(ptr), (void)(size), writebacks++)
++""" + constants + alpha + """
++int main(void)
++{
++    enum { PAGES = MASK_STORED_HEIGHT / MASK_PAGE_HEIGHT };
++    PspRenderTexture overlay = {.page_rows = PAGES};
++    overlay.pages = calloc(PAGES, sizeof(TexturePage));
++    assert(overlay.pages);
++    for (int i = 0; i < PAGES; ++i) {
++        overlay.pages[i].pitch = MASK_STORED_WIDTH;
++        overlay.pages[i].bytes = (size_t)MASK_STORED_WIDTH * MASK_PAGE_HEIGHT * 4;
++        overlay.pages[i].pixels = malloc(overlay.pages[i].bytes);
++        assert(overlay.pages[i].pixels);
++        uint32_t *pixels = overlay.pages[i].pixels;
++        for (int j = 0; j < MASK_STORED_WIDTH * MASK_PAGE_HEIGHT; ++j)
++            pixels[j] = 0x00abcdefu;
++    }
++    uint8_t red[MASK_WIDTH * MASK_HEIGHT];
++    uint8_t source_alpha[256];
++    for (int y = 0; y < MASK_HEIGHT; ++y)
++        for (int x = 0; x < MASK_WIDTH; ++x)
++            red[y * MASK_WIDTH + x] = (uint8_t)((x * 7 + y * 3) & 255);
++    for (int i = 0; i < 256; ++i)
++        source_alpha[i] = (uint8_t)((i * 13 + 7) & 255);
++
++    psp_render_masked_overlay_alpha(&overlay, red, source_alpha);
++    assert(writebacks == PAGES);
++
++    /* Pin the 1,1,1,2 horizontal and vertical 5:4 box filter. */
++    for (int y = 0; y < MASK_STORED_HEIGHT; ++y) {
++        int top_y = y * 5 / 4;
++        const uint8_t *top = red + top_y * MASK_WIDTH;
++        uint32_t *dst = (uint32_t *)overlay.pages[y / MASK_PAGE_HEIGHT].pixels +
++                        (size_t)(y % MASK_PAGE_HEIGHT) * MASK_STORED_WIDTH;
++        for (int k = 0, x = 0; x < MASK_WIDTH; x += 5, k += 4) {
++            unsigned expected[4];
++            if (y % 4 != 3) {
++                expected[0] = source_alpha[top[x]];
++                expected[1] = source_alpha[top[x + 1]];
++                expected[2] = source_alpha[top[x + 2]];
++                expected[3] = (source_alpha[top[x + 3]] + source_alpha[top[x + 4]]) >> 1;
++            } else {
++                const uint8_t *bottom = top + MASK_WIDTH;
++                expected[0] = (source_alpha[top[x]] + source_alpha[bottom[x]]) >> 1;
++                expected[1] = (source_alpha[top[x + 1]] + source_alpha[bottom[x + 1]]) >> 1;
++                expected[2] = (source_alpha[top[x + 2]] + source_alpha[bottom[x + 2]]) >> 1;
++                expected[3] = (source_alpha[top[x + 3]] + source_alpha[top[x + 4]] +
++                                source_alpha[bottom[x + 3]] + source_alpha[bottom[x + 4]]) >> 2;
++            }
++            for (int i = 0; i < 4; ++i) {
++                assert((dst[k + i] & 0x00ffffffu) == 0x00abcdefu);
++                assert((dst[k + i] >> 24) == expected[i]);
++            }
++        }
++    }
++
++    for (int i = 0; i < PAGES; ++i)
++        free(overlay.pages[i].pixels);
++    free(overlay.pages);
++}
++"""
++        with tempfile.TemporaryDirectory() as work:
++            path = Path(work) / "mask.c"
++            binary = path.with_suffix("")
++            path.write_text(fixture)
++            subprocess.run(["cc", "-Wall", "-Wextra", "-Werror", "-DPSP_PERF=0", "-I", RUNTIME,
++                            path, "-o", binary], check=True)
++            subprocess.run([binary], check=True)
++
++
++if __name__ == "__main__":
++    unittest.main()
+--- /dev/null
++++ b/tests/test_indexed_cg_pages.py
+@@ -0,0 +1,237 @@
++import subprocess
++import sys
++import tempfile
++import unittest
++from pathlib import Path
++
++RUNTIME = Path(__file__).resolve().parents[1] / "runtime"
++TOOLS = Path(__file__).resolve().parents[1] / "tools"
++sys.path.insert(0, str(TOOLS))
++import cg_page_plan
++
++
++class IndexedCGPagesTest(unittest.TestCase):
++    def _snippets(self):
++        source = (RUNTIME / "psp_render.c").read_text()
++        page = source[source.index("typedef struct {\n    int width, height, pitch;"):
++                      source.index("\ntypedef struct {\n    uintptr_t offset;")]
++        texture = source[source.index("struct PspRenderTexture {"):source.index("\nstatic PspRenderTexture *cg_art;")]
++        math = source[source.index("static int smaller("):source.index("\nstatic int screen_clip_x")]
++        pages = source[source.index("/* Experimental PT8P paged CG support."):
++                       source.index("\nvoid psp_render_texture_update(", source.index("/* Experimental PT8P paged CG support."))]
++        return page, texture, math, pages
++
++    def test_pt8p_loader_keeps_one_palette_per_band_and_a_partial_last_band(self):
++        page, texture, math, pages = self._snippets()
++        fixture = """
++#include <assert.h>
++#include <malloc.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include "psp_render.h"
++#define PAGE_SIZE 512
++#define GU_PSM_T8 5
++#define GC_MALLOC_ATOMIC_UNCOLLECTABLE(bytes) memalign(64, bytes)
++#define sceKernelDcacheWritebackRange(ptr, size) ((void)(ptr), (void)(size))
++static size_t psp_texture_bytes;
++""" + page + texture + math + pages + """
++void psp_render_texture_destroy(PspRenderTexture *texture)
++{
++    if (!texture)
++        return;
++    for (int i = 0; i < texture->page_columns * texture->page_rows; ++i) {
++        TexturePage *page = &texture->pages[i];
++        if (page->pixels) {
++            psp_texture_bytes -= page->bytes;
++            free(page->pixels);
++        }
++    }
++    free(texture);
++}
++
++static void write_file(FILE *file, const void *data, size_t bytes)
++{
++    assert(fwrite(data, bytes, 1, file) == 1);
++}
++
++int main(void)
++{
++    enum { W = 340, H = 10, BAND = 4, PAGES = 3 };
++    static const uint16_t header_sizes[6] = {W, H, W, H, BAND, PAGES};
++    uint32_t palettes[PAGES][256];
++    uint8_t indices[PAGES][W * BAND];
++    for (int p = 0; p < PAGES; ++p) {
++        for (int i = 0; i < 256; ++i)
++            palettes[p][i] = ((uint32_t)p << 24) | (uint32_t)i;
++        for (int y = 0; y < BAND; ++y)
++            for (int x = 0; x < W; ++x)
++                indices[p][y * W + x] = (uint8_t)((p * 17 + y * 3 + x) & 255);
++    }
++
++    FILE *file = tmpfile();
++    assert(file);
++    assert(fwrite("PT8P", 4, 1, file) == 1);
++    assert(fwrite(header_sizes, sizeof(header_sizes), 1, file) == 1);
++    for (int p = 0; p < PAGES; ++p) {
++        int rows = p == PAGES - 1 ? H - (PAGES - 1) * BAND : BAND;
++        write_file(file, palettes[p], sizeof(palettes[p]));
++        write_file(file, indices[p], (size_t)W * rows);
++    }
++    rewind(file);
++    int w = 0, h = 0;
++    PspRenderTexture *texture = psp_render_read_indexed_pages(file, &w, &h);
++    assert(texture && w == W && h == H);
++    assert(texture->page_rows == PAGES && texture->page_height == BAND && texture->page_columns == 1);
++    assert(texture->format == GU_PSM_T8);
++    size_t expected_bytes = 0;
++    for (int p = 0; p < PAGES; ++p) {
++        int rows = p == PAGES - 1 ? H - (PAGES - 1) * BAND : BAND;
++        TexturePage *page = &texture->pages[p];
++        assert(page->width == 512);
++        assert(page->height == (rows == 2 ? 2 : 4));
++        assert(page->pitch == 512);
++        size_t index_bytes = (size_t)page->pitch * page->height;
++        size_t palette_offset = (index_bytes + 63) & ~(size_t)63;
++        expected_bytes += palette_offset + 1024;
++        assert(!memcmp(page->palette, palettes[p], sizeof(palettes[p])));
++        for (int y = 0; y < rows; ++y)
++            assert(!memcmp((uint8_t *)page->pixels + (size_t)y * page->pitch,
++                           indices[p] + y * W, W));
++    }
++    assert(psp_texture_bytes == expected_bytes);
++    psp_render_texture_destroy(texture);
++    assert(psp_texture_bytes == 0);
++    fclose(file);
++
++    /* A truncated page must release every already allocated band. */
++    file = tmpfile();
++    assert(file);
++    assert(fwrite("PT8P", 4, 1, file) == 1);
++    assert(fwrite(header_sizes, sizeof(header_sizes), 1, file) == 1);
++    write_file(file, palettes[0], sizeof(palettes[0]));
++    write_file(file, indices[0], W * BAND - 3);
++    rewind(file);
++    assert(!psp_render_read_indexed_pages(file, &w, &h));
++    assert(psp_texture_bytes == 0);
++    fclose(file);
++
++    /* Reject a page count that disagrees with the declared geometry. */
++    file = tmpfile();
++    assert(file);
++    assert(fwrite("PT8P", 4, 1, file) == 1);
++    const uint16_t bad[6] = {W, H, W, H, BAND, 2};
++    assert(fwrite(bad, sizeof(bad), 1, file) == 1);
++    rewind(file);
++    assert(!psp_render_read_indexed_pages(file, &w, &h));
++    assert(psp_texture_bytes == 0);
++    fclose(file);
++}
++"""
++        with tempfile.TemporaryDirectory() as work:
++            path = Path(work) / "pages.c"
++            binary = path.with_suffix("")
++            path.write_text(fixture)
++            subprocess.run(["cc", "-Wall", "-Wextra", "-Werror", "-I", RUNTIME, path, "-o", binary],
++                           check=True)
++            subprocess.run([binary], check=True)
++
++    def test_python_plan_container_round_trips_through_the_runtime_loader(self):
++        page_def, texture_def, math_def, pages_def = self._snippets()
++        fixture = """
++#include <malloc.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include "psp_render.h"
++#define PAGE_SIZE 512
++#define GU_PSM_T8 5
++#define GC_MALLOC_ATOMIC_UNCOLLECTABLE(bytes) memalign(64, bytes)
++#define sceKernelDcacheWritebackRange(ptr, size) ((void)(ptr), (void)(size))
++static size_t psp_texture_bytes;
++""" + page_def + texture_def + math_def + pages_def + """
++void psp_render_texture_destroy(PspRenderTexture *texture)
++{
++    if (!texture)
++        return;
++    for (int i = 0; i < texture->page_columns * texture->page_rows; ++i) {
++        TexturePage *page = &texture->pages[i];
++        if (page->pixels) {
++            psp_texture_bytes -= page->bytes;
++            free(page->pixels);
++        }
++    }
++    free(texture);
++}
++
++static uint32_t fnv1a(uint32_t hash, const uint8_t *data, size_t bytes)
++{
++    for (size_t i = 0; i < bytes; ++i) {
++        hash ^= data[i];
++        hash *= 16777619u;
++    }
++    return hash;
++}
++
++int main(int argc, char **argv)
++{
++    if (argc != 2)
++        return 2;
++    FILE *file = fopen(argv[1], "rb");
++    if (!file)
++        return 3;
++    int w = 0, h = 0;
++    PspRenderTexture *texture = psp_render_read_indexed_pages(file, &w, &h);
++    fclose(file);
++    if (!texture)
++        return 4;
++    printf("OK %d %d %d %d\\n", w, h, texture->page_rows, texture->page_height);
++    for (int p = 0; p < texture->page_rows; ++p) {
++        TexturePage *page = &texture->pages[p];
++        int rows = (p + 1) * texture->page_height <= h ? texture->page_height
++                                                       : h - p * texture->page_height;
++        uint32_t hash = 2166136261u;
++        hash = fnv1a(hash, (const uint8_t *)page->palette, 1024);
++        for (int y = 0; y < rows; ++y)
++            hash = fnv1a(hash, (const uint8_t *)page->pixels + (size_t)y * page->pitch, (size_t)w);
++        printf("PAGE %d %u\\n", p, (unsigned)hash);
++    }
++    psp_render_texture_destroy(texture);
++    return 0;
++}
++"""
++        width, height, band = 7, 5, 2
++        pixels = b"".join(bytes(((x * 11) & 255, (y * 23) & 255, ((x + y) * 7) & 255, 255))
++                          for y in range(height) for x in range(width))
++        plan = cg_page_plan.plan_indexed(pixels, width, height, page_height=band)
++        self.assertTrue(all(page.exact for page in plan.pages))
++
++        def fnv1a(data):
++            value = 2166136261
++            for byte in data:
++                value ^= byte
++                value = (value * 16777619) & 0xffffffff
++            return value
++
++        with tempfile.TemporaryDirectory() as work:
++            path = Path(work) / "pages.c"
++            binary = path.with_suffix("")
++            path.write_text(fixture)
++            container = Path(work) / "cg.xnb.pt8p"
++            cg_page_plan.write_pt8p(plan, container)
++            compile_result = subprocess.run(
++                ["cc", "-Wall", "-Wextra", "-Werror", "-I", RUNTIME, path, "-o", binary],
++                capture_output=True, text=True)
++            self.assertEqual(compile_result.returncode, 0, compile_result.stderr)
++            result = subprocess.run([binary, container], check=True, capture_output=True, text=True)
++        lines = result.stdout.strip().splitlines()
++        self.assertEqual(lines[0], f"OK {width} {height} {len(plan.pages)} {band}")
++        for index, page in enumerate(plan.pages):
++            self.assertEqual(lines[index + 1],
++                             f"PAGE {index} {fnv1a(page.palette + page.indices)}")
++
++
++if __name__ == "__main__":
++    unittest.main()
+--- /dev/null
++++ b/tools/cg_page_plan.py
+@@ -0,0 +1,265 @@
++#!/usr/bin/env python3
++"""Plan paged CG storage without changing the shipped PSP assets.
++
++The PSP GE limits one texture page to 512x512 texels.  A tall picture such as
++``cg_blue`` (340x758) is currently reduced to a small single surface, which
++loses most of its vertical detail.  This tool measures two bounded page plans
++for the original pixels:
++
++* lossless RGBA pages, where every source texel is preserved;
++* T8 pages with one CLUT per horizontal band, which store much less data but
++  quantise any band that contains more than 256 RGBA colours.
++
++It only reads an XNB and prints a report (or writes the optional PT8P sidecar).
++The PSP runtime does not consume the sidecar yet; see the patch report.
++"""
++
++import argparse
++import json
++import struct
++import sys
++from collections import Counter
++from dataclasses import dataclass
++from pathlib import Path
++
++sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "runtime"))
++from prepare_textures import TEXTURE_HEADER, texture_offset
++
++PT8P_HEADER = struct.Struct("<4s6H")
++TRANSPARENT = b"\0\0\0\0"
++PALETTE_BYTES = 256 * 4
++MIN_PAGE_HEIGHT = 1
++MAX_PAGE_HEIGHT = 512
++MAX_PAGE_COUNT = 512
++
++
++def _next_power_of_two(value):
++    result = 1
++    while result < value:
++        result *= 2
++    return result
++
++
++def _padded_page_bytes(width, rows, pixel_bytes):
++    # The native renderer pads every page to a power-of-two width and height.
++    pitch = max(_next_power_of_two(width), 16 if pixel_bytes == 1 else 4)
++    return pitch * _next_power_of_two(rows) * pixel_bytes
++
++
++def rgba_page_bytes(width, height, page_height):
++    if not (1 <= width <= 512 and 1 <= page_height <= 512):
++        raise ValueError("RGBA page width/height must be in 1..512")
++    total = 0
++    pages = 0
++    for y in range(0, height, page_height):
++        rows = min(page_height, height - y)
++        total += _padded_page_bytes(width, rows, 4)
++        pages += 1
++    return pages, total
++
++
++@dataclass(frozen=True)
++class IndexedPage:
++    y: int
++    rows: int
++    palette: bytes
++    indices: bytes
++    exact_pixels: int
++    max_error: int
++
++    @property
++    def exact(self):
++        return self.exact_pixels == self.rows * (len(self.indices) // self.rows)
++
++
++@dataclass(frozen=True)
++class IndexedPlan:
++    width: int
++    height: int
++    page_height: int
++    pages: tuple
++
++    @property
++    def total_bytes(self):
++        total = 0
++        for page in self.pages:
++            index_area = _padded_page_bytes(self.width, page.rows, 1)
++            # Keep the palette 64-byte aligned, as create_indexed() does.
++            palette_offset = (index_area + 63) & ~63
++            total += palette_offset + PALETTE_BYTES
++        return total
++
++    @property
++    def exact_pixels(self):
++        return sum(page.exact_pixels for page in self.pages)
++
++    @property
++    def pixels(self):
++        return self.width * self.height
++
++    @property
++    def max_error(self):
++        return max((page.max_error for page in self.pages), default=0)
++
++
++def _palette_for(colors, max_colors=256):
++    """Return (palette bytes, lookup) with index 0 reserved for transparent."""
++    if max_colors < 2 or max_colors > 256:
++        raise ValueError("max_colors must be in 2..256")
++    counts = Counter(colors)
++    ordered = [color for color, _ in counts.most_common()]
++    if TRANSPARENT in counts:
++        ordered.remove(TRANSPARENT)
++        ordered.insert(0, TRANSPARENT)
++    elif len(ordered) < max_colors:
++        ordered.insert(0, TRANSPARENT)
++    else:
++        ordered = ordered[:max_colors - 1]
++        ordered.insert(0, TRANSPARENT)
++    palette = list(ordered[:max_colors])
++    if len(palette) < max_colors:
++        palette.append(TRANSPARENT)
++    palette_bytes = b"".join(palette).ljust(PALETTE_BYTES, b"\0")
++    lookup = {color: index for index, color in enumerate(palette[:max_colors])}
++    return palette_bytes, palette[:max_colors], lookup
++
++
++def _nearest(palette, color):
++    # Alpha matters for CG fades; Manhattan distance is deterministic and
++    # cheap enough for the handful of bands that exceed 256 colours.
++    r, g, b, a = color
++    best = 0
++    best_distance = None
++    for index, candidate in enumerate(palette):
++        cr, cg, cb, ca = candidate
++        distance = abs(r - cr) + abs(g - cg) + abs(b - cb) + abs(a - ca)
++        if best_distance is None or distance < best_distance:
++            best = index
++            best_distance = distance
++            if distance == 0:
++                break
++    return best
++
++
++def plan_indexed(pixels, width, height, page_height=16, max_colors=256):
++    """Build a vertical-band T8 plan with one CLUT per band."""
++    if not (1 <= width <= 512):
++        raise ValueError("indexed width must be in 1..512")
++    if not (1 <= page_height <= 512):
++        raise ValueError("page_height must be in 1..512")
++    if len(pixels) != width * height * 4:
++        raise ValueError("RGBA payload does not match width*height*4")
++    pages = []
++    for y in range(0, height, page_height):
++        rows = min(page_height, height - y)
++        start = y * width * 4
++        end = start + rows * width * 4
++        band = pixels[start:end]
++        colors = [band[i:i + 4] for i in range(0, len(band), 4)]
++        palette_bytes, palette, lookup = _palette_for(colors, max_colors)
++        indices = bytearray(len(colors))
++        exact = 0
++        max_error = 0
++        for i, color in enumerate(colors):
++            index = lookup.get(color)
++            if index is None:
++                index = _nearest(palette, color)
++                sampled = palette[index]
++                error = max(abs(color[j] - sampled[j]) for j in range(4))
++                max_error = max(max_error, error)
++            else:
++                exact += 1
++            indices[i] = index
++        pages.append(IndexedPage(y, rows, palette_bytes, bytes(indices), exact, max_error))
++    return IndexedPlan(width, height, page_height, tuple(pages))
++
++
++def write_pt8p(plan, destination):
++    """Write the optional PT8P sidecar consumed by the experimental loader."""
++    if len(plan.pages) > MAX_PAGE_COUNT or plan.height > 8192:
++        raise ValueError("page count or logical height exceeds the container limit")
++    data = bytearray(PT8P_HEADER.pack(
++        b"PT8P", plan.width, plan.height, plan.width, plan.height,
++        plan.page_height, len(plan.pages)))
++    for page in plan.pages:
++        data.extend(page.palette)
++        data.extend(page.indices)
++    Path(destination).write_bytes(data)
++    return len(data)
++
++
++def read_xnb_pixels(path):
++    data = Path(path).read_bytes()
++    offset = texture_offset(data)
++    if offset is None:
++        raise ValueError("expected a Texture2D XNB")
++    surface, width, height, mips, length = TEXTURE_HEADER.unpack_from(data, offset)
++    start = offset + TEXTURE_HEADER.size
++    if surface != 0 or mips < 1 or length != width * height * 4 or start + length > len(data):
++        raise ValueError("expected an uncompressed RGBA level-0 payload")
++    return data[start:start + length], width, height
++
++
++def summarize(pixels, width, height, page_height):
++    plan = plan_indexed(pixels, width, height, page_height)
++    rgba_pages, rgba_bytes = rgba_page_bytes(width, height, min(page_height, 512))
++    return {
++        "page_height": page_height,
++        "pages": len(plan.pages),
++        "bytes": plan.total_bytes,
++        "exact_pixels": plan.exact_pixels,
++        "pixels": plan.pixels,
++        "exact_percent": 100.0 * plan.exact_pixels / plan.pixels,
++        "max_error": plan.max_error,
++        "max_band_colors": max(
++            len({bytes(pixels[i:i + 4]) for i in range(page.y * width * 4,
++                (page.y + page.rows) * width * 4, 4)}) for page in plan.pages),
++        "rgba_pages": rgba_pages,
++        "rgba_bytes": rgba_bytes,
++    }
++
++
++def analyze(path, page_heights=(4, 8, 16, 32, 64, 128, 256, 512)):
++    pixels, width, height = read_xnb_pixels(path)
++    colors = {pixels[i:i + 4] for i in range(0, len(pixels), 4)}
++    rows = [summarize(pixels, width, height, h) for h in page_heights]
++    return {
++        "width": width,
++        "height": height,
++        "unique_colors": len(colors),
++        "overall_palette_fits": len(colors) <= 255,
++        "page_plans": rows,
++    }
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("xnb", type=Path)
++    parser.add_argument("--json", action="store_true", help="emit machine-readable JSON")
++    parser.add_argument("--write-pt8p", type=Path, help="write the experimental sidecar")
++    parser.add_argument("--page-height", type=int, default=16,
++                        help="band height for --write-pt8p (default 16)")
++    args = parser.parse_args()
++    try:
++        report = analyze(args.xnb)
++        if args.write_pt8p:
++            pixels, width, height = read_xnb_pixels(args.xnb)
++            plan = plan_indexed(pixels, width, height, args.page_height)
++            report["written_bytes"] = write_pt8p(plan, args.write_pt8p)
++        if args.json:
++            print(json.dumps(report, indent=2))
++            return
++        print(f"{args.xnb}: {report['width']}x{report['height']}, "
++              f"{report['unique_colors']} unique RGBA values")
++        print("page_height  pages     bytes  exact%  max_error  rgba_bytes")
++        for row in report["page_plans"]:
++            print(f"{row['page_height']:>11} {row['pages']:>6} {row['bytes']:>9} "
++                  f"{row['exact_percent']:>6.1f} {row['max_error']:>10} {row['rgba_bytes']:>11}")
++        if "written_bytes" in report:
++            print(f"wrote {report['written_bytes']} bytes")
++    except (OSError, ValueError, struct.error) as error:
++        parser.exit(1, f"{args.xnb}: {error}\n")
++
++
++if __name__ == "__main__":
++    main()

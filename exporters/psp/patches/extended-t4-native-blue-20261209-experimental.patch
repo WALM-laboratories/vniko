@@ -1,0 +1,611 @@
+--- a/Makefile
++++ b/Makefile
+@@ -6,6 +6,8 @@
+ SLOT_TEST ?= 0
+ PROFILE ?= 0
+ CG_TILES ?= 0
++NATIVE_BLUE ?= 0
++T4_PILOT ?= 0
+ 
+ ifeq ($(PSP_PERF),1)
+ VARIANT := profile
+@@ -49,11 +51,27 @@
+ endif
+ CG_BUILD_PATHS := $(abspath $(BUILD)) $(realpath $(BUILD))
+ ifeq ($(CG_TILES),1)
+-ifeq ($(filter %-cg-tiles,$(abspath $(BUILD))),)
++ifeq ($(findstring -cg-tiles,$(abspath $(BUILD))),)
+ override BUILD := $(if $(filter %/ %/. %/..,$(BUILD)),$(abspath $(BUILD)),$(BUILD))-cg-tiles
+ endif
+-else ifneq ($(filter %-cg-tiles,$(CG_BUILD_PATHS)),)
++else ifneq ($(findstring -cg-tiles,$(CG_BUILD_PATHS)),)
+ $(error BUILD=$(BUILD) is reserved for CG_TILES=1)
++endif
++BLUE_BUILD_PATHS := $(abspath $(BUILD)) $(realpath $(BUILD))
++ifeq ($(NATIVE_BLUE),1)
++ifeq ($(findstring -native-blue,$(abspath $(BUILD))),)
++override BUILD := $(if $(filter %/ %/. %/..,$(BUILD)),$(abspath $(BUILD)),$(BUILD))-native-blue
++endif
++else ifneq ($(findstring -native-blue,$(BLUE_BUILD_PATHS)),)
++$(error BUILD=$(BUILD) is reserved for NATIVE_BLUE=1)
++endif
++T4_BUILD_PATHS := $(abspath $(BUILD)) $(realpath $(BUILD))
++ifeq ($(T4_PILOT),1)
++ifeq ($(findstring -t4-pilot,$(abspath $(BUILD))),)
++override BUILD := $(if $(filter %/ %/. %/..,$(BUILD)),$(abspath $(BUILD)),$(BUILD))-t4-pilot
++endif
++else ifneq ($(findstring -t4-pilot,$(T4_BUILD_PATHS)),)
++$(error BUILD=$(BUILD) is reserved for T4_PILOT=1)
+ endif
+ 
+ V ?= ../../v_linux/v/vnew
+@@ -388,7 +406,7 @@
+ BOOT_VSRC := $(BOOT)/vsrc
+ PROFILE_VSRC := $(addprefix runtime/,profile_snapshot_psp.v profile_transaction_psp.v profile_import_psp.v profile_migration_psp.v profile_io_psp.v profile_game_psp.v)
+ 
+-$(BOOT_VSRC)/.stamp: $(BOOT_LINUX_SRC) $(PROFILE_VSRC) $(MAP_BACKGROUND_V) runtime/adapt_profile.py runtime/openal_psp/player.v runtime/walm_psp.v runtime/xnb_lzx_psp.v runtime/texture_resolver_psp.v runtime/xnb_psp.v runtime/wme_view_psp.v runtime/wme_splash_psp.v runtime/game_perf_psp.v runtime/game_map_draw_psp.v runtime/desktop_cache_psp.v runtime/title_frame_psp.v runtime/window_scale_psp.v runtime/map_event_stream_psp.v runtime/adapt_texture_sources.py runtime/adapt_v_c.py $(BENCHMARK_INPUTS) Makefile | $(BOOT)
++$(BOOT_VSRC)/.stamp: $(BOOT_LINUX_SRC) $(PROFILE_VSRC) $(MAP_BACKGROUND_V) runtime/native_blue_psp.v runtime/adapt_profile.py runtime/openal_psp/player.v runtime/walm_psp.v runtime/xnb_lzx_psp.v runtime/texture_resolver_psp.v runtime/xnb_psp.v runtime/wme_view_psp.v runtime/wme_splash_psp.v runtime/game_perf_psp.v runtime/game_map_draw_psp.v runtime/desktop_cache_psp.v runtime/title_frame_psp.v runtime/window_scale_psp.v runtime/map_event_stream_psp.v runtime/adapt_texture_sources.py runtime/adapt_v_c.py $(BENCHMARK_INPUTS) Makefile | $(BOOT)
+ 	rm -rf "$(BOOT_VSRC)"
+ 	mkdir -p "$(BOOT_VSRC)/exporters/linux_sdl2/openal"
+ 	cp $(BOOT_LINUX_SRC) "$(BOOT_VSRC)/"
+@@ -402,7 +420,7 @@
+ 	cp runtime/wme_splash_psp.v "$(BOOT_VSRC)/wme_splash.v"
+ 	cp runtime/game_perf_psp.v "$(BOOT_VSRC)/game_perf.v"
+ 	cp $(MAP_BACKGROUND_V) runtime/game_map_draw_psp.v runtime/desktop_cache_psp.v runtime/title_frame_psp.v \
+-		runtime/window_scale_psp.v runtime/map_event_stream_psp.v "$(BOOT_VSRC)/"
++		runtime/window_scale_psp.v runtime/map_event_stream_psp.v runtime/native_blue_psp.v "$(BOOT_VSRC)/"
+ 	"$(PYTHON)" runtime/adapt_texture_sources.py "$(BOOT_VSRC)"
+ ifeq ($(PSP_BENCHMARK),1)
+ 	"$(PYTHON)" tools/adapt_benchmark.py "$(BOOT_VSRC)"
+@@ -526,7 +544,7 @@
+ 	touch "$@"
+ 
+ $(PSP_CONTENT): $(CONTENT_INPUTS) runtime/prepare_textures.py Makefile | $(UMD)
+-	"$(PYTHON)" runtime/prepare_textures.py "$(GAME)/content" "$@"
++	"$(PYTHON)" runtime/prepare_textures.py "$(GAME)/content" "$@" $(if $(filter 1,$(NATIVE_BLUE)),--native-blue,) $(if $(filter 1,$(T4_PILOT)),--t4-pilot,)
+ 	touch "$@"
+ 
+ ifeq ($(CG_TILES),1)
+--- a/runtime/adapt_texture_sources.py
++++ b/runtime/adapt_texture_sources.py
+@@ -223,9 +223,16 @@
+     source = replace_once(
+         source,
+         "\timage := load_xnb_file(resolved) or {",
++        "\tif assets.renderer != 0 {\n"
++        "\t\tif native := assets.psp_native_blue(resolved) {\n"
++        "\t\t\tassets.textures[resolved] = native\n"
++        "\t\t\tassets.psp_touch_texture(resolved)\n"
++        "\t\t\treturn native\n"
++        "\t\t}\n"
++        "\t}\n"
+         "\tif assets.renderer != 0 && (path.starts_with('pictures/cg_wake')"
+         " || path in ['pictures/cg_niko_in_bed_zoom', 'pictures/cg_niko_in_bed_zoom_en',"
+-        " 'npc/vehicle_blue_minecart_square']) {\n"
++        " 'npc/vehicle_blue_minecart_square', 'pictures/b0']) {\n"
+         "\t\tmut w, mut h := 0, 0\n"
+         "\t\tmut handle := voidptr(0)\n"
+         "\t\tif resolved.ends_with('/pictures/cg_niko_in_bed_zoom.xnb') {\n"
+--- /dev/null
++++ b/runtime/native_blue_psp.v
+@@ -0,0 +1,26 @@
++module main
++
++import core.gamescript
++
++fn C.psp_gc_free_bytes() usize
++
++// 12 RGBA pages of 512x64, one 340x64 RGBA scratch band and a 2 MiB
++// reserve. Aggregate free bytes are only a conservative preflight, not
++// proof of contiguous allocations or of a full 32 MiB operating envelope.
++fn psp_native_blue_budget(free_bytes usize) bool {
++	return free_bytes >= usize(12 * 512 * 64 * 4 + 340 * 64 * 4 + 2 * 1024 * 1024)
++}
++
++// Optional, exact source pixels. Any unavailable/invalid sidecar or failed
++// page allocation falls back to the ordinary staged XNB in load_plain().
++fn (mut assets GameAssets) psp_native_blue(path string) ?GameTexture {
++	if !path.ends_with('/pictures/cg_blue.xnb') { return none }
++	native_path := path + '.native'
++	image := psp_atlas_header(native_path) or { return none }
++	if image.atlas_offset == 0 || image.w != 340 || image.h != 758
++		|| !psp_native_blue_budget(C.psp_gc_free_bytes()) { return none }
++	handle := assets.psp_load_atlas(native_path, image, gamescript.tone_zero, 0, 100, voidptr(0)) or {
++		return none
++	}
++	return GameTexture{handle, image.w, image.h}
++}
+--- a/runtime/prepare_textures.py
++++ b/runtime/prepare_textures.py
+@@ -102,14 +102,16 @@
+     return header + pixels + GEOMETRY.pack(b"PSPX", width, height)
+ 
+ 
+-def indexed_texture(data, *, sprite=False):
++def indexed_texture(data, *, sprite=False, four_bit=False):
+     offset = texture_offset(data)
+     if offset is None:
+         return None
+     surface, width, height, _, length = TEXTURE_HEADER.unpack_from(data, offset)
+     if sprite and 0 < width <= 512 and 0 < height <= 512:
+-        header = struct.pack("<4sHH", b"PT8S", width, height)
++        header = struct.pack("<4sHH", b"PT4S" if four_bit else b"PT8S", width, height)
+     else:
++        if four_bit:
++            return None
+         header = {(320, 240): b"PT8W", (640, 480): b"PT8Z"}.get((width, height))
+     if surface != 0 or header is None or length != width * height * 4:
+         return None
+@@ -122,9 +124,16 @@
+     for i in range(0, length, 4):
+         color = bytes(pixels[i:i + 4])
+         index = palette.setdefault(color, len(palette))
+-        if index >= 256:
++        if index >= (16 if four_bit else 256):
+             return None
+         indices.append(index)
++    if four_bit:
++        packed = bytearray()
++        for y in range(height):
++            row = indices[y * width:(y + 1) * width]
++            for x in range(0, width, 2):
++                packed.append(row[x] | ((row[x + 1] if x + 1 < width else 0) << 4))
++        indices = packed
+     return header + b"".join(palette).ljust(1024, b"\0") + indices
+ 
+ 
+@@ -150,7 +159,7 @@
+     return None
+ 
+ 
+-def stage_content(source, output):
++def stage_content(source, output, *, native_blue=False, t4_pilot=False):
+     if not source.is_dir() or output == source or source in output.parents or output in source.parents:
+         raise ValueError("content source and destination must be separate trees")
+     output.parent.mkdir(parents=True, exist_ok=True)
+@@ -169,6 +178,12 @@
+                 try:
+                     original = path.read_bytes()
+                     replacement = resize_texture(original, relative)
++                    if native_blue and relative == Path("pictures/cg_blue.xnb"):
++                        target.with_suffix(".xnb.native").write_bytes(original)
++                    if t4_pilot and relative == Path("pictures/b0.xnb"):
++                        indexed = indexed_texture(original, sprite=True, four_bit=True)
++                        if indexed is not None:
++                            target.with_suffix(".xnb.pt8").write_bytes(indexed)
+                     if relative.parts[0] in LOCATION_ATLAS_DIRS:
+                         mask = clear_tile_mask(original)
+                         if mask is not None:
+@@ -203,8 +218,13 @@
+     parser = argparse.ArgumentParser(description=__doc__)
+     parser.add_argument("source", type=Path)
+     parser.add_argument("output", type=Path)
++    parser.add_argument("--native-blue", action="store_true",
++                        help="include the experimental full-resolution cg_blue sidecar")
++    parser.add_argument("--t4-pilot", action="store_true",
++                        help="include the experimental lossless b0 T4 sidecar")
+     args = parser.parse_args()
+     try:
+-        stage_content(args.source.resolve(), args.output.resolve())
++        stage_content(args.source.resolve(), args.output.resolve(), native_blue=args.native_blue,
++                      t4_pilot=args.t4_pilot)
+     except (OSError, ValueError) as error:
+         parser.exit(1, f"{error}\n")
+--- a/runtime/psp_render.c
++++ b/runtime/psp_render.c
+@@ -1035,10 +1035,47 @@
+         sceKernelDcacheWritebackRange(page->pixels, page->bytes);
+     }
+ #if PSP_PERF
+-    perf_stats.upload_bytes += (uint64_t)texture->stored_width * texture->stored_height +
++    perf_stats.upload_bytes += (uint64_t)(texture->format == GU_PSM_T4 ?
++                               (texture->stored_width + 1) / 2 : texture->stored_width) * texture->stored_height +
+                                1024 * texture->page_columns;
+     sample_texture_peaks();
+ #endif
++}
++
++static PspRenderTexture *create_indexed_t4(const uint32_t *palette, int width, int height)
++{
++    if (!palette || width <= 0 || width > PAGE_SIZE || height <= 0 || height > PAGE_SIZE)
++        return NULL;
++    PspRenderTexture *texture = calloc(1, sizeof(*texture) + sizeof(TexturePage));
++    if (!texture)
++        return NULL;
++    texture->width = texture->pixel_width = texture->stored_width = width;
++    texture->height = texture->pixel_height = texture->stored_height = height;
++    texture->format = GU_PSM_T4;
++    texture->page_columns = texture->page_rows = 1;
++    texture->page_height = PAGE_SIZE;
++    texture->pages = (TexturePage *)(texture + 1);
++    TexturePage *page = texture->pages;
++    page->width = next_power_of_two(width);
++    page->height = next_power_of_two(height);
++    page->pitch = page->width < 32 ? 32 : page->width;
++    page->format = GU_PSM_T4;
++    size_t index_bytes = (size_t)page->pitch * page->height / 2;
++    size_t palette_offset = (index_bytes + 63) & ~(size_t)63;
++    page->bytes = palette_offset + 256 * sizeof(*palette);
++    page->pixels = memalign(64, page->bytes);
++    page->native_pixels = page->pixels != NULL;
++    if (!page->pixels)
++        page->pixels = GC_MALLOC_ATOMIC_UNCOLLECTABLE(page->bytes);
++    if (!page->pixels) {
++        psp_render_texture_destroy(texture);
++        return NULL;
++    }
++    memset(page->pixels, 0, palette_offset);
++    page->palette = (uint32_t *)((uint8_t *)page->pixels + palette_offset);
++    memcpy(page->palette, palette, 256 * sizeof(*palette));
++    psp_texture_bytes += page->bytes;
++    return texture;
+ }
+ 
+ PspRenderTexture *psp_render_texture_indexed(const uint8_t *indices, const uint32_t *palette,
+@@ -1056,19 +1093,21 @@
+ 
+ PspRenderTexture *psp_render_read_indexed_texture(FILE *file, int *width, int *height)
+ {
+-    enum { ROWS = 16, MAX_WIDTH = 640 };
++    /* Keep staging bounded without a 10 KiB array on the game thread stack. */
++    enum { ROWS = 4, MAX_WIDTH = 640 };
+     char magic[4];
+     uint32_t palette[256];
+     if (fread(magic, sizeof(magic), 1, file) != 1)
+         return NULL;
+-    int w, h;
++    int w, h, four_bit = 0;
+     if (memcmp(magic, "PT8W", 4) == 0) {
+         w = 320;
+         h = 240;
+     } else if (memcmp(magic, "PT8Z", 4) == 0) {
+         w = 640;
+         h = 480;
+-    } else if (memcmp(magic, "PT8S", 4) == 0) {
++    } else if (memcmp(magic, "PT8S", 4) == 0 || memcmp(magic, "PT4S", 4) == 0) {
++        four_bit = magic[2] == '4';
+         uint16_t dimensions[2];
+         if (fread(dimensions, sizeof(dimensions), 1, file) != 1 ||
+             dimensions[0] > PAGE_SIZE || dimensions[1] > PAGE_SIZE)
+@@ -1080,9 +1119,25 @@
+     }
+     if (fread(palette, sizeof(palette), 1, file) != 1)
+         return NULL;
+-    PspRenderTexture *texture = create_indexed(palette, w, h, w, h);
++    PspRenderTexture *texture = four_bit ? create_indexed_t4(palette, w, h) :
++                                           create_indexed(palette, w, h, w, h);
+     if (!texture)
+         return NULL;
++    if (four_bit) {
++        TexturePage *page = texture->pages;
++        size_t row_bytes = ((size_t)w + 1) / 2;
++        for (int y = 0; y < h; ++y) {
++            uint8_t *row = (uint8_t *)page->pixels + (size_t)y * page->pitch / 2;
++            if (fread(row, 1, row_bytes, file) != row_bytes) {
++                psp_render_texture_destroy(texture);
++                return NULL;
++            }
++        }
++        finish_indexed(texture);
++        *width = w;
++        *height = h;
++        return texture;
++    }
+     uint8_t rows[ROWS * MAX_WIDTH];
+     for (int y = 0; y < h; y += ROWS) {
+         int count = smaller(ROWS, h - y);
+--- a/runtime/xnb_psp.v
++++ b/runtime/xnb_psp.v
+@@ -239,7 +239,8 @@
+ // compressed and resized (PSPX) textures use the ordinary decoder.
+ fn psp_atlas_header(path string) !XnbTexture {
+ 	if path.ends_with('/tilesets/start.xnb')
+-		|| !(path.contains('/tilesets/') || path.contains('/autotiles/')) {
++		|| !(path.contains('/tilesets/') || path.contains('/autotiles/')
++		|| path.ends_with('/pictures/cg_blue.xnb.native')) {
+ 		return XnbTexture{}
+ 	}
+ 	size := os.file_size(path)
+--- a/tests/test_indexed_cg_stream.py
++++ b/tests/test_indexed_cg_stream.py
+@@ -23,10 +23,20 @@
+ #include <string.h>
+ #include "psp_render.h"
+ #define PAGE_SIZE 512
++#define GU_PSM_T4 4
+ #define GU_PSM_T8 5
+ #define GC_MALLOC_ATOMIC_UNCOLLECTABLE(bytes) memalign(64, bytes)
+ #define sceKernelDcacheWritebackRange(ptr, size) ((void)(ptr), (void)(size))
+ static size_t psp_texture_bytes;
++static size_t max_read_bytes;
++static size_t monitored_fread(void *ptr, size_t size, size_t count, FILE *file)
++{
++    size_t bytes = size * count;
++    if (bytes > max_read_bytes)
++        max_read_bytes = bytes;
++    return fread(ptr, size, count, file);
++}
++#define fread monitored_fread
+ """ + page + texture + math + indexed + """
+ void psp_render_texture_destroy(PspRenderTexture *texture)
+ {
+@@ -62,6 +72,7 @@
+     rewind(file);
+     PspRenderTexture *stream = psp_render_read_indexed_texture(file, &w, &h);
+     assert(stream && w == W && h == H && stream->page_columns == 2);
++    assert(max_read_bytes <= 2560);
+     assert(psp_texture_bytes == 395264);
+     PspRenderTexture *memory = psp_render_texture_indexed(indices, palette, W, H, W, H);
+     assert(memory);
+@@ -78,19 +89,45 @@
+     assert(psp_texture_bytes == 0);
+     fclose(file);
+ 
+-    const uint16_t dimensions[2] = {160, 160};
++    const uint16_t dimensions[2] = {160, 159};
+     file = tmpfile();
+     assert(file);
+     assert(fwrite("PT8S", 4, 1, file) == 1);
+     assert(fwrite(dimensions, sizeof(dimensions), 1, file) == 1);
+     assert(fwrite(palette, sizeof(palette), 1, file) == 1);
+-    assert(fwrite(indices, 160 * 160, 1, file) == 1);
++    assert(fwrite(indices, 160 * 159, 1, file) == 1);
+     rewind(file);
+     stream = psp_render_read_indexed_texture(file, &w, &h);
+-    assert(stream && w == 160 && h == 160 && stream->page_columns == 1);
++    assert(stream && w == 160 && h == 159 && stream->page_columns == 1);
+     assert(psp_texture_bytes == 256 * 256 + 1024);
+     for (int y = 0; y < h; ++y)
+         assert(!memcmp((uint8_t *)stream->pages[0].pixels + y * 256, indices + y * w, w));
++    psp_render_texture_destroy(stream);
++    assert(psp_texture_bytes == 0);
++    fclose(file);
++
++    const uint16_t t4_dimensions[2] = {5, 3};
++    const uint8_t t4_rows[9] = {0x21,0x43,0x05, 0x76,0x98,0x0a, 0xcb,0xed,0x0f};
++    file = tmpfile();
++    assert(file);
++    assert(fwrite("PT4S", 4, 1, file) == 1);
++    assert(fwrite(t4_dimensions, sizeof(t4_dimensions), 1, file) == 1);
++    assert(fwrite(palette, sizeof(palette), 1, file) == 1);
++    assert(fwrite(t4_rows, sizeof(t4_rows) - 1, 1, file) == 1);
++    rewind(file);
++    assert(!psp_render_read_indexed_texture(file, &w, &h));
++    assert(psp_texture_bytes == 0);
++    assert(fseek(file, 0, SEEK_END) == 0 && fputc(t4_rows[8], file) != EOF);
++    rewind(file);
++    stream = psp_render_read_indexed_texture(file, &w, &h);
++    assert(stream && w == 5 && h == 3 && stream->format == GU_PSM_T4);
++    assert(stream->pages[0].pitch == 32 && psp_texture_bytes == 1088);
++    for (int y = 0; y < 3; ++y) {
++        uint8_t *row = (uint8_t *)stream->pages[0].pixels + y * 16;
++        assert(!memcmp(row, t4_rows + y * 3, 3));
++        for (int x = 3; x < 16; ++x) assert(row[x] == 0);
++    }
++    assert(!memcmp(stream->pages[0].palette, palette, sizeof(palette)));
+     psp_render_texture_destroy(stream);
+     assert(psp_texture_bytes == 0);
+     fclose(file);
+--- /dev/null
++++ b/tests/test_native_blue_stream.py
+@@ -0,0 +1,155 @@
++import shutil
++import subprocess
++import tempfile
++import unittest
++from pathlib import Path
++
++from test_prepare_textures import make_texture
++
++PSP = Path(__file__).resolve().parents[1]
++V = PSP.parents[1] / "v_linux/v/vnew"
++
++
++class NativeBlueStreamTest(unittest.TestCase):
++    def test_native_build_uses_distinct_staging_and_rejects_reuse(self):
++        cmd = ["make", "-s", "--eval=print-build:;@echo $(BUILD)", "print-build",
++               "BUILD=build/blue-fixture"]
++        native = subprocess.run(cmd + ["NATIVE_BLUE=1"], cwd=PSP, capture_output=True, text=True)
++        self.assertEqual(native.returncode, 0, native.stdout + native.stderr)
++        self.assertEqual(native.stdout.strip(), "build/blue-fixture-native-blue")
++        plain = subprocess.run(cmd[:-1] + ["BUILD=build/blue-fixture-native-blue", "NATIVE_BLUE=0"],
++                               cwd=PSP, capture_output=True, text=True)
++        self.assertNotEqual(plain.returncode, 0)
++
++    def test_native_loader_is_reachable_from_plain_texture_loader(self):
++        with tempfile.TemporaryDirectory() as work:
++            root = Path(work)
++            shutil.copytree(PSP.parent / "linux_sdl2/src", root / "vsrc")
++            shutil.copyfile(PSP / "runtime/wme_view_psp.v", root / "vsrc/wme_view.v")
++            subprocess.run(["python3", PSP / "runtime/adapt_texture_sources.py", root / "vsrc"], check=True)
++            boot = (root / "vsrc/wme_boot.v").read_text()
++            loader = boot.split("fn (mut assets GameAssets) load_plain", 1)[1].split(
++                "fn (mut assets GameAssets) upload", 1)[0]
++            self.assertIn("assets.psp_native_blue(resolved)", loader)
++            self.assertIn("assets.textures[resolved] = native", loader)
++            self.assertIn("assets.psp_touch_texture(resolved)", loader)
++            self.assertIn("'pictures/b0'", loader)
++
++    def test_t4_build_has_own_staging_and_rejects_reuse(self):
++        cmd = ["make", "-s", "--eval=print-build:;@echo $(BUILD)", "print-build"]
++        native = subprocess.run(cmd + ["BUILD=build/t4-fixture", "T4_PILOT=1"],
++                                cwd=PSP, capture_output=True, text=True)
++        self.assertEqual(native.returncode, 0, native.stdout + native.stderr)
++        self.assertEqual(native.stdout.strip(), "build/t4-fixture-t4-pilot")
++        plain = subprocess.run(cmd + ["BUILD=build/t4-fixture-t4-pilot", "T4_PILOT=0"],
++                               cwd=PSP, capture_output=True, text=True)
++        self.assertNotEqual(plain.returncode, 0)
++
++    def test_combined_build_paths_cannot_be_reused_with_any_flag_disabled(self):
++        cmd = ["make", "-s", "--eval=print-build:;@echo $(BUILD)", "print-build"]
++        mixed = "BUILD=build/combined-cg-tiles-native-blue-t4-pilot"
++        for flags in (
++            ["CG_TILES=0", "NATIVE_BLUE=1", "T4_PILOT=1"],
++            ["CG_TILES=1", "NATIVE_BLUE=0", "T4_PILOT=1"],
++            ["CG_TILES=1", "NATIVE_BLUE=1", "T4_PILOT=0"],
++        ):
++            result = subprocess.run(cmd + [mixed] + flags, cwd=PSP, capture_output=True, text=True)
++            self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
++
++    def test_native_loader_falls_back_on_absent_bad_or_failed_sidecar(self):
++        with tempfile.TemporaryDirectory() as work:
++            root = Path(work)
++            shutil.copyfile(PSP / "runtime/native_blue_psp.v", root / "native_blue_psp.v")
++            (root / "gc_stub.c").write_text("""
++#include <stddef.h>
++static size_t available = 8000000;
++size_t psp_gc_free_bytes(void) { return available; }
++void psp_test_set_free(size_t bytes) { available = bytes; }
++""")
++            (root / "main.v").write_text("""
++module main
++import core.gamescript
++#include "gc_stub.c"
++fn C.psp_test_set_free(usize)
++struct XnbTexture {
++    w int
++    h int
++    atlas_offset int
++}
++struct GameTexture {
++    texture voidptr
++    w int
++    h int
++}
++struct GameAssets {
++mut:
++    attempts int
++}
++fn psp_atlas_header(path string) !XnbTexture {
++    if path.starts_with('bad/') { return error('bad header') }
++    if path.starts_with('missing/') { return XnbTexture{} }
++    return XnbTexture{340, 758, 64}
++}
++fn (mut a GameAssets) psp_load_atlas(path string, image XnbTexture, _ gamescript.GameTone, _ int, _ int, _ voidptr) !voidptr {
++    a.attempts++
++    if path.starts_with('failed/') { return error('out of memory') }
++    assert image.w == 340 && image.h == 758
++    return voidptr(42)
++}
++fn main() {
++    mut a := GameAssets{}
++    assert !psp_native_blue_budget(3757055)
++    assert psp_native_blue_budget(3757056)
++    C.psp_test_set_free(3757055)
++    assert a.psp_native_blue('good/pictures/cg_blue.xnb') == none
++    assert a.attempts == 0
++    C.psp_test_set_free(8000000)
++    assert a.psp_native_blue('other/pictures/cg_red.xnb') == none
++    assert a.psp_native_blue('missing/pictures/cg_blue.xnb') == none
++    assert a.psp_native_blue('bad/pictures/cg_blue.xnb') == none
++    assert a.psp_native_blue('failed/pictures/cg_blue.xnb') == none
++    assert a.attempts == 1
++    t := a.psp_native_blue('good/pictures/cg_blue.xnb') or { panic('missing native blue') }
++    assert t.w == 340 && t.h == 758 && t.texture == voidptr(42)
++    assert a.attempts == 2
++}
++""")
++            paths = f"{root}|{PSP.parents[1]}|@vlib|@vmodules"
++            result = subprocess.run([V, "-cc", "cc", "-cflags", f"-I{root}",
++                                     "-path", paths, "run", root],
++                                    cwd=PSP.parents[1], capture_output=True, text=True)
++            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
++
++    def test_native_header_validates_full_payload_and_does_not_change_other_images(self):
++        with tempfile.TemporaryDirectory() as work:
++            root = Path(work)
++            for name in ("xnb_psp.v", "xnb_lzx_psp.v"):
++                shutil.copyfile(PSP / "runtime" / name, root / name)
++            pictures = root / "pictures"
++            pictures.mkdir()
++            payload = make_texture(340, 758)
++            (pictures / "cg_blue.xnb.native").write_bytes(payload)
++            (pictures / "other.xnb.native").write_bytes(payload)
++            (pictures / "broken.xnb.native").write_bytes(payload[:-1])
++            (root / "main.v").write_text("""
++module main
++import os
++fn main() {
++    root := os.args[1] + '/pictures/'
++    blue := psp_atlas_header(root + 'cg_blue.xnb.native') or { panic(err) }
++    assert blue.w == 340 && blue.h == 758 && blue.atlas_offset > 0
++    other := psp_atlas_header(root + 'other.xnb.native') or { panic(err) }
++    assert other.atlas_offset == 0
++    // A truncated sidecar must never be treated as a valid native payload.
++    os.write_file_array(root + 'cg_blue.xnb.native', os.read_bytes(root + 'broken.xnb.native')!)!
++    broken := psp_atlas_header(root + 'cg_blue.xnb.native') or { XnbTexture{} }
++    assert broken.atlas_offset == 0
++}
++""")
++            result = subprocess.run([V, "-cc", "cc", "run", root, root],
++                                    cwd=PSP.parents[1], capture_output=True, text=True)
++            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
++
++
++if __name__ == "__main__":
++    unittest.main()
+--- a/tests/test_prepare_textures.py
++++ b/tests/test_prepare_textures.py
+@@ -34,6 +34,22 @@
+         source = make_texture(320, 240)
+         converted = resize_texture(source, Path("pictures/cg_niko.xnb"))
+         self.assert_storage(converted, (240, 180), (320, 240))
++
++    def test_native_blue_sidecar_is_opt_in_and_keeps_original_with_fallback(self):
++        source = make_texture(340, 758)
++        with tempfile.TemporaryDirectory() as work:
++            root = Path(work)
++            path = root / "source/pictures/cg_blue.xnb"
++            path.parent.mkdir(parents=True)
++            path.write_bytes(source)
++            stage_content(root / "source", root / "default")
++            stage_content(root / "source", root / "native", native_blue=True)
++            fallback = root / "default/pictures/cg_blue.xnb"
++            candidate = root / "native/pictures/cg_blue.xnb"
++            self.assertFalse(fallback.with_suffix(".xnb.native").exists())
++            self.assertEqual(candidate.read_bytes(), fallback.read_bytes())
++            self.assert_storage(candidate.read_bytes(), (81, 180), (340, 758))
++            self.assertEqual(candidate.with_suffix(".xnb.native").read_bytes(), source)
+ 
+     def test_atlas_is_reduced_without_changing_logical_coordinates(self):
+         source = make_texture(424, 276)
+@@ -89,6 +105,39 @@
+             self.assertEqual(indexed[4 + index * 4:8 + index * 4], b"\x11\x33\x55\xff")
+         self.assertEqual(len(indexed[1028:]), 320 * 240)
+ 
++    def test_t4_preserves_odd_rows_and_rejects_too_many_exact_colors(self):
++        source = bytearray(make_texture(5, 3))
++        offset = texture_offset(source) + 20
++        colors = [bytes((i, 2 * i, 3 * i, 255)) for i in range(1, 16)]
++        source[offset:] = b"".join(colors)
++        packed = indexed_texture(source, sprite=True, four_bit=True)
++        self.assertEqual(packed[:8], struct.pack("<4sHH", b"PT4S", 5, 3))
++        self.assertEqual(packed[8:12], b"\0\0\0\0")
++        self.assertEqual(packed[1032:], bytes((0x21, 0x43, 0x05, 0x76, 0x98, 0x0a, 0xcb, 0xed, 0x0f)))
++        for i, color in enumerate(colors, 1):
++            self.assertEqual(packed[8 + 4*i:12 + 4*i], color)
++        large = bytearray(make_texture(4, 4))
++        offset = texture_offset(large) + 20
++        large[offset:] = b"".join(bytes((i, i, i, 255)) for i in range(16))
++        self.assertIsNone(indexed_texture(large, sprite=True, four_bit=True))
++
++    def test_t4_pilot_is_opt_in_and_keeps_rgba_fallback(self):
++        source = make_texture(320, 240)
++        with tempfile.TemporaryDirectory() as work:
++            root = Path(work)
++            path = root / "source/pictures/b0.xnb"
++            path.parent.mkdir(parents=True)
++            path.write_bytes(source)
++            stage_content(root / "source", root / "normal")
++            stage_content(root / "source", root / "t4", t4_pilot=True)
++            normal = root / "normal/pictures/b0.xnb"
++            pilot = root / "t4/pictures/b0.xnb"
++            self.assertEqual(normal.read_bytes(), pilot.read_bytes())
++            self.assertFalse(normal.with_suffix(".xnb.pt8").exists())
++            sidecar = pilot.with_suffix(".xnb.pt8").read_bytes()
++            self.assertEqual(sidecar[:8], struct.pack("<4sHH", b"PT4S", 320, 240))
++            self.assertEqual(len(sidecar), 8 + 1024 + 320 * 240 // 2)
++
+     def test_zoom_sidecar_keeps_native_pixels_for_two_pages(self):
+         source = make_texture(640, 480)
+         indexed = indexed_texture(source)

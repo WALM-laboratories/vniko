@@ -1,0 +1,58 @@
+--- a/runtime/psp_render.c
++++ b/runtime/psp_render.c
+@@ -1056,7 +1056,8 @@
+ 
+ PspRenderTexture *psp_render_read_indexed_texture(FILE *file, int *width, int *height)
+ {
+-    enum { ROWS = 16, MAX_WIDTH = 640 };
++    /* Keep staging bounded without a 10 KiB array on the game thread stack. */
++    enum { ROWS = 4, MAX_WIDTH = 640 };
+     char magic[4];
+     uint32_t palette[256];
+     if (fread(magic, sizeof(magic), 1, file) != 1)
+--- a/tests/test_indexed_cg_stream.py
++++ b/tests/test_indexed_cg_stream.py
+@@ -27,6 +27,15 @@
+ #define GC_MALLOC_ATOMIC_UNCOLLECTABLE(bytes) memalign(64, bytes)
+ #define sceKernelDcacheWritebackRange(ptr, size) ((void)(ptr), (void)(size))
+ static size_t psp_texture_bytes;
++static size_t max_read_bytes;
++static size_t monitored_fread(void *ptr, size_t size, size_t count, FILE *file)
++{
++    size_t bytes = size * count;
++    if (bytes > max_read_bytes)
++        max_read_bytes = bytes;
++    return fread(ptr, size, count, file);
++}
++#define fread monitored_fread
+ """ + page + texture + math + indexed + """
+ void psp_render_texture_destroy(PspRenderTexture *texture)
+ {
+@@ -62,6 +71,7 @@
+     rewind(file);
+     PspRenderTexture *stream = psp_render_read_indexed_texture(file, &w, &h);
+     assert(stream && w == W && h == H && stream->page_columns == 2);
++    assert(max_read_bytes <= 2560);
+     assert(psp_texture_bytes == 395264);
+     PspRenderTexture *memory = psp_render_texture_indexed(indices, palette, W, H, W, H);
+     assert(memory);
+@@ -78,16 +88,16 @@
+     assert(psp_texture_bytes == 0);
+     fclose(file);
+ 
+-    const uint16_t dimensions[2] = {160, 160};
++    const uint16_t dimensions[2] = {160, 159};
+     file = tmpfile();
+     assert(file);
+     assert(fwrite("PT8S", 4, 1, file) == 1);
+     assert(fwrite(dimensions, sizeof(dimensions), 1, file) == 1);
+     assert(fwrite(palette, sizeof(palette), 1, file) == 1);
+-    assert(fwrite(indices, 160 * 160, 1, file) == 1);
++    assert(fwrite(indices, 160 * 159, 1, file) == 1);
+     rewind(file);
+     stream = psp_render_read_indexed_texture(file, &w, &h);
+-    assert(stream && w == 160 && h == 160 && stream->page_columns == 1);
++    assert(stream && w == 160 && h == 159 && stream->page_columns == 1);
+     assert(psp_texture_bytes == 256 * 256 + 1024);
+     for (int y = 0; y < h; ++y)
+         assert(!memcmp((uint8_t *)stream->pages[0].pixels + y * 256, indices + y * w, w));

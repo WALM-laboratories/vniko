@@ -1,0 +1,256 @@
+--- a/Makefile
++++ b/Makefile
+@@ -337,7 +337,8 @@
+ 	mkdir -p "$(abspath $(BUILD))"; \
+ 	work=$$(mktemp -d "$(abspath $(BUILD))/tile-parity.XXXXXX"); \
+ 	trap 'rm -f -- "$$work/"*.v; rmdir "$$work"' EXIT; \
+-	cp tests/map_background_index_test.v runtime/map_background_index_psp.v tests/tile_draw_parity_test.v tests/desktop_cache_test.v tests/title_frame_test.v tests/window_scale_test.v tests/map_event_stream_test.v \
++	cp tests/slideshow_layers_test.v tests/slideshow_clock_test.v runtime/slideshow_layers_psp.v runtime/slideshow_clock_psp.v \
++		tests/map_background_index_test.v runtime/map_background_index_psp.v tests/tile_draw_parity_test.v tests/desktop_cache_test.v tests/title_frame_test.v tests/window_scale_test.v tests/map_event_stream_test.v \
+ 		tests/transition_mask_test.v runtime/xnb_psp.v runtime/xnb_lzx_psp.v runtime/texture_resolver_psp.v \
+ 		runtime/game_map_draw_psp.v runtime/desktop_cache_psp.v runtime/title_frame_psp.v \
+ 		runtime/window_scale_psp.v runtime/map_event_stream_psp.v "$$work/"; \
+@@ -388,7 +389,7 @@
+ BOOT_VSRC := $(BOOT)/vsrc
+ PROFILE_VSRC := $(addprefix runtime/,profile_snapshot_psp.v profile_transaction_psp.v profile_import_psp.v profile_migration_psp.v profile_io_psp.v profile_game_psp.v)
+ 
+-$(BOOT_VSRC)/.stamp: $(BOOT_LINUX_SRC) $(PROFILE_VSRC) $(MAP_BACKGROUND_V) runtime/adapt_profile.py runtime/openal_psp/player.v runtime/walm_psp.v runtime/xnb_lzx_psp.v runtime/texture_resolver_psp.v runtime/xnb_psp.v runtime/wme_view_psp.v runtime/wme_splash_psp.v runtime/game_perf_psp.v runtime/game_map_draw_psp.v runtime/desktop_cache_psp.v runtime/title_frame_psp.v runtime/window_scale_psp.v runtime/map_event_stream_psp.v runtime/adapt_texture_sources.py runtime/adapt_v_c.py $(BENCHMARK_INPUTS) Makefile | $(BOOT)
++$(BOOT_VSRC)/.stamp: $(BOOT_LINUX_SRC) $(PROFILE_VSRC) $(MAP_BACKGROUND_V) runtime/slideshow_layers_psp.v runtime/slideshow_clock_psp.v runtime/adapt_profile.py runtime/openal_psp/player.v runtime/walm_psp.v runtime/xnb_lzx_psp.v runtime/texture_resolver_psp.v runtime/xnb_psp.v runtime/wme_view_psp.v runtime/wme_splash_psp.v runtime/game_perf_psp.v runtime/game_map_draw_psp.v runtime/desktop_cache_psp.v runtime/title_frame_psp.v runtime/window_scale_psp.v runtime/map_event_stream_psp.v runtime/adapt_texture_sources.py runtime/adapt_v_c.py $(BENCHMARK_INPUTS) Makefile | $(BOOT)
+ 	rm -rf "$(BOOT_VSRC)"
+ 	mkdir -p "$(BOOT_VSRC)/exporters/linux_sdl2/openal"
+ 	cp $(BOOT_LINUX_SRC) "$(BOOT_VSRC)/"
+@@ -401,6 +402,8 @@
+ 	cp runtime/wme_view_psp.v "$(BOOT_VSRC)/wme_view.v"
+ 	cp runtime/wme_splash_psp.v "$(BOOT_VSRC)/wme_splash.v"
+ 	cp runtime/game_perf_psp.v "$(BOOT_VSRC)/game_perf.v"
++	cp runtime/slideshow_layers_psp.v "$(BOOT_VSRC)/"
++	cp runtime/slideshow_clock_psp.v "$(BOOT_VSRC)/"
+ 	cp $(MAP_BACKGROUND_V) runtime/game_map_draw_psp.v runtime/desktop_cache_psp.v runtime/title_frame_psp.v \
+ 		runtime/window_scale_psp.v runtime/map_event_stream_psp.v "$(BOOT_VSRC)/"
+ 	"$(PYTHON)" runtime/adapt_texture_sources.py "$(BOOT_VSRC)"
+--- a/runtime/prepare_textures.py
++++ b/runtime/prepare_textures.py
+@@ -26,6 +26,7 @@
+ WAKE_FRAMES = {f"cg_wake{i}" for i in range(1, 6)}
+ ZOOM_FRAMES = {"cg_niko_in_bed_zoom", "cg_niko_in_bed_zoom_en"}
+ INDEXED_SPRITES = {Path("npc/vehicle_blue_minecart_square.xnb")}
++OPAQUE_SLIDES = {Path(f"pictures/b{i}.xnb") for i in range(10)}
+ ATLAS_MAX_SIDE = 256
+ ATLAS_MAX_PIXELS = ATLAS_MAX_SIDE * ATLAS_MAX_SIDE
+ LOCATION_ATLAS_DIRS = {"tilesets", "autotiles"}
+@@ -87,7 +88,7 @@
+         if relative_path in BOOT_LOGOS:
+             limit = (480, 272)
+         else:
+-            limit = (384, 288) if wake_picture else ART_SIZE
++            limit = (384, 288) if wake_picture else ((320, 240) if relative_path.parts[0] == "pictures" else ART_SIZE)
+         scale = min(limit[0] / width, limit[1] / height, 1)
+         stored = (max(1, round(width * scale)), max(1, round(height * scale)))
+         sampling = Image.Resampling.LANCZOS
+@@ -168,6 +169,14 @@
+             if path.suffix.lower() == ".xnb":
+                 try:
+                     original = path.read_bytes()
++                    if relative in OPAQUE_SLIDES:
++                        offset = texture_offset(original)
++                        if offset is None:
++                            raise ValueError("slideshow image is not a texture")
++                        surface, width, height, _, length = TEXTURE_HEADER.unpack_from(original, offset)
++                        alpha = original[offset + TEXTURE_HEADER.size + 3:offset + TEXTURE_HEADER.size + length:4]
++                        if surface != 0 or (width, height) != (320, 240) or len(alpha) != 320 * 240 or any(a != 255 for a in alpha):
++                            raise ValueError("slideshow cover must be fully opaque 320x240 RGBA")
+                     replacement = resize_texture(original, relative)
+                     if relative.parts[0] in LOCATION_ATLAS_DIRS:
+                         mask = clear_tile_mask(original)
+--- a/runtime/adapt_texture_sources.py
++++ b/runtime/adapt_texture_sources.py
+@@ -794,7 +794,8 @@
+         "\t\t\t.pictures {\n"
+         "\t\t\t\tassets.transient_shading = true\n"
+         "\t\t\t\tdefer { assets.transient_shading = false }\n"
+-        "\t\t\t\tfor picture in session.pictures.draw_states() {")
++        "\t\t\t\tpictures := session.pictures.draw_states()\n"
++        "\t\t\t\tfor picture in pictures[psp_first_visible_picture(pictures)..] {")
+     source = replace_once(source, "\t} else {\n\t\tfor layer in s.loaded.layers[0] {",
+         "\t} else if zoomed && !m.wrapping && s.loaded.psp_ground.blocks.len > 0 {\n"
+         "\t\te.psp_draw_ground(s, tone, mut assets, mut batch)!\n"
+@@ -1258,6 +1259,16 @@
+         "\tids := s.loaded.event_ids\n"
+         "\tC.psp_actor_scan_begin(&s.world, ids.data, ids.len)\n"
+         "\tdefer { C.psp_actor_scan_end() }")
++    source = replace_once(source, "\tmut clock := GameClock{}\n",
++        "\tmut clock := GameClock{}\n"
++        "\tmut slideshow_clock := PspSlideshowClock{}\n"
++        "\tslideshow_watch := time.new_stopwatch()\n")
++    source = replace_once(source, "\t\t\tsession.tick_twm_cursor(input.pointer, mut host)!\n",
++        "\t\t\tsession.tick_twm_cursor(input.pointer, mut host)!\n"
++        "\t\t\tif slideshow_clock.skip(slideshow_watch.elapsed().microseconds(),\n"
++        "\t\t\t\tsession.pictures.pictures.len > 0 && session.transition <= 0) {\n"
++        "\t\t\t\tcontinue\n"
++        "\t\t\t}\n")
+     source = replace_once(source, "\tfor id in ids {\n\t\tmut actor :=",
+                           "\tfor index, id in ids {\n\t\tmut actor :=")
+     source = replace_once(source, "\t\t\t\ts.world.entities[id] = actor\n\t\t\t\ts.run_main(",
+--- /dev/null
++++ b/runtime/slideshow_layers_psp.v
+@@ -0,0 +1,20 @@
++module main
++
++import core.gamescript
++
++// Only these original, fully opaque, fullscreen pictures are certified.
++fn psp_first_visible_picture(pictures []gamescript.PictureDraw) int {
++	mut first := 0
++	for i := pictures.len - 1; i >= 0; i-- {
++		p := pictures[i].sprite
++		if p.asset !in ['pictures/b0', 'pictures/b1', 'pictures/b2', 'pictures/b3',
++			'pictures/b4', 'pictures/b5', 'pictures/b6', 'pictures/b7',
++			'pictures/b8', 'pictures/b9'] { continue }
++		if p.opacity != 1 || p.blend != .normal || p.hue != 0 { continue }
++		if p.position.x != 0 || p.position.y != 0 || p.source.x != 0 || p.source.y != 0 { continue }
++		if p.source.w != 320 || p.source.h != 240 || p.scale_x != 2 || p.scale_y != 2 { continue }
++		first = i
++		break
++	}
++	return first
++}
+--- /dev/null
++++ b/runtime/slideshow_clock_psp.v
+@@ -0,0 +1,32 @@
++module main
++
++struct PspSlideshowClock {
++mut:
++	active bool
++	start_us i64
++	ticks i64
++	skips int
++}
++
++// Each call follows a completed logical tick. Preserve input and simulation
++// order, but occasionally omit drawing while catching up to the 60 Hz clock.
++fn (mut c PspSlideshowClock) skip(now_us i64, active bool) bool {
++	if !active {
++		c.active = false
++		return false
++	}
++	if !c.active || now_us < c.start_us || now_us - c.start_us > c.ticks * 1000000 / 60 + 250000 {
++		c.active = true
++		c.start_us = now_us
++		c.ticks = 1
++		c.skips = 0
++		return false
++	}
++	c.ticks++
++	if now_us - c.start_us >= c.ticks * 1000000 / 60 && c.skips < 2 {
++		c.skips++
++		return true
++	}
++	c.skips = 0
++	return false
++}
+--- a/tests/test_prepare_textures.py
++++ b/tests/test_prepare_textures.py
+@@ -16,6 +16,17 @@
+ 
+ 
+ class PrepareTexturesTest(unittest.TestCase):
++    def test_slideshow_cover_must_be_fully_opaque(self):
++        source = bytearray(make_texture(320, 240))
++        source[texture_offset(source) + 23] = 0
++        with tempfile.TemporaryDirectory() as work:
++            root = Path(work)
++            path = root / "source/pictures/b0.xnb"
++            path.parent.mkdir(parents=True)
++            path.write_bytes(source)
++            with self.assertRaises(ValueError):
++                stage_content(root / "source", root / "output")
++
+     def test_large_logo_keeps_its_logical_size(self):
+         source = make_texture(1280, 960)
+         converted = resize_texture(source, Path("the_world_machine/felix.xnb"))
+@@ -30,10 +41,15 @@
+                 converted = resize_texture(make_texture(*original), Path(f"partner_logos/{name}.xnb"))
+                 self.assert_storage(converted, stored, original)
+ 
+-    def test_art_is_reduced_to_a_small_psp_surface(self):
++    def test_ordinary_art_preserves_native_320_by_240(self):
+         source = make_texture(320, 240)
+         converted = resize_texture(source, Path("pictures/cg_niko.xnb"))
+-        self.assert_storage(converted, (240, 180), (320, 240))
++        self.assertIsNone(converted)
++
++    def test_large_ordinary_art_retains_320_by_240(self):
++        source = make_texture(640, 480)
++        converted = resize_texture(source, Path("pictures/cg_niko.xnb"))
++        self.assert_storage(converted, (320, 240), (640, 480))
+ 
+     def test_atlas_is_reduced_without_changing_logical_coordinates(self):
+         source = make_texture(424, 276)
+--- /dev/null
++++ b/tests/slideshow_layers_test.v
+@@ -0,0 +1,44 @@
++module main
++
++import core.gamescript
++
++fn test_opaque_cover_skips_only_lower_pictures() {
++	pictures := [
++		gamescript.PictureDraw{sprite: gamescript.SpriteDraw{asset: 'pictures/b9'}},
++		gamescript.PictureDraw{sprite: gamescript.SpriteDraw{
++			asset: 'pictures/b0'
++			position: gamescript.Vec2{0, 0}
++			source: gamescript.Rect{0, 0, 320, 240}
++			scale_x: 2
++			scale_y: 2
++			opacity: 1
++		}},
++	]
++	assert psp_first_visible_picture(pictures) == 1
++}
++
++fn test_translucent_art_does_not_hide_lower_pictures() {
++	pictures := [
++		gamescript.PictureDraw{sprite: gamescript.SpriteDraw{asset: 'pictures/b9'}},
++		gamescript.PictureDraw{sprite: gamescript.SpriteDraw{
++			asset: 'pictures/b0'
++			source: gamescript.Rect{0, 0, 320, 240}
++			scale_x: 2
++			scale_y: 2
++			opacity: 0.5
++		}},
++	]
++	assert psp_first_visible_picture(pictures) == 0
++}
++
++fn test_unknown_or_additive_or_incomplete_covers_do_not_hide() {
++	for sprite in [
++		gamescript.SpriteDraw{asset: 'pictures/unknown', source: gamescript.Rect{0, 0, 320, 240}, scale_x: 2, scale_y: 2},
++		gamescript.SpriteDraw{asset: 'pictures/b0', source: gamescript.Rect{0, 0, 320, 240}, scale_x: 2, scale_y: 2, blend: .additive},
++		gamescript.SpriteDraw{asset: 'pictures/b0', source: gamescript.Rect{0, 0, 320, 240}, scale_x: 1, scale_y: 2},
++	] {
++		pictures := [gamescript.PictureDraw{}, gamescript.PictureDraw{sprite: sprite}]
++		assert psp_first_visible_picture(pictures) == 0
++	}
++	assert psp_first_visible_picture([]gamescript.PictureDraw{}) == 0
++}
+--- /dev/null
++++ b/tests/slideshow_clock_test.v
+@@ -0,0 +1,17 @@
++module main
++
++fn test_slideshow_clock_catches_up_without_discarding_ticks() {
++	mut c := PspSlideshowClock{}
++	assert c.skip(0, true) == false
++	assert c.skip(50000, true) == true
++	assert c.skip(50000, true) == true
++	assert c.skip(50000, true) == false
++}
++
++fn test_inactive_and_large_pause_reset_clock() {
++	mut c := PspSlideshowClock{}
++	assert !c.skip(0, true)
++	assert !c.skip(5000000, true)
++	assert !c.skip(5010000, false)
++	assert !c.skip(8000000, true)
++}

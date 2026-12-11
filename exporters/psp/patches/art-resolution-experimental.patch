@@ -1,0 +1,31 @@
+--- a/runtime/prepare_textures.py
++++ b/runtime/prepare_textures.py
+@@ -87,7 +87,7 @@
+         if relative_path in BOOT_LOGOS:
+             limit = (480, 272)
+         else:
+-            limit = (384, 288) if wake_picture else ART_SIZE
++            limit = (384, 288) if wake_picture else ((320, 240) if relative_path.parts[0] == "pictures" else ART_SIZE)
+         scale = min(limit[0] / width, limit[1] / height, 1)
+         stored = (max(1, round(width * scale)), max(1, round(height * scale)))
+         sampling = Image.Resampling.LANCZOS
+--- a/tests/test_prepare_textures.py
++++ b/tests/test_prepare_textures.py
+@@ -30,10 +30,15 @@
+                 converted = resize_texture(make_texture(*original), Path(f"partner_logos/{name}.xnb"))
+                 self.assert_storage(converted, stored, original)
+ 
+-    def test_art_is_reduced_to_a_small_psp_surface(self):
++    def test_ordinary_art_preserves_native_320_by_240(self):
+         source = make_texture(320, 240)
+         converted = resize_texture(source, Path("pictures/cg_niko.xnb"))
+-        self.assert_storage(converted, (240, 180), (320, 240))
++        self.assertIsNone(converted)
++
++    def test_large_ordinary_art_retains_320_by_240(self):
++        source = make_texture(640, 480)
++        converted = resize_texture(source, Path("pictures/cg_niko.xnb"))
++        self.assert_storage(converted, (320, 240), (640, 480))
+ 
+     def test_atlas_is_reduced_without_changing_logical_coordinates(self):
+         source = make_texture(424, 276)
